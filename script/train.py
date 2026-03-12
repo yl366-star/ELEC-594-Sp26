@@ -77,7 +77,7 @@ def _forward_model(model, rgb_frames, mask, pose, flow):
 def train_main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_root", type=str, required=True)
-    parser.add_argument("--num_frames", type=int, default=2)
+    parser.add_argument("--num_frames", type=int, default=5)
     parser.add_argument("--use_flow", action="store_true")
     parser.add_argument("--use_mask", action="store_true")
     parser.add_argument("--w_weingarten", type=float, default=0.0)
@@ -126,7 +126,7 @@ def train_main():
 
     target_size = (args.target_h, args.target_w)
 
-    full_ds = Mirror3DDataset(DIR=args.data_root, target_size=target_size, is_train=True)
+    full_ds = Mirror3DDataset(DIR=args.data_root, target_size=target_size, is_train=True, num_frames=args.num_frames)
     n_total = len(full_ds)
     n_val = max(1, int(round(n_total * args.val_ratio)))
     n_train = max(1, n_total - n_val)
@@ -225,15 +225,18 @@ def train_main():
                 else:
                     raise ValueError(f"gt_normals must be (B,3,H,W) or (B,H,W,3), got {tuple(gt.shape)}")
 
-                if mask is not None:
-                    if mask.dim() == 3:
-                        vm = mask
-                    elif mask.dim() == 4 and mask.shape[1] == 1:
-                        vm = mask[:, 0]
-                    else:
-                        raise ValueError(f"mask must be (B,H,W) or (B,1,H,W), got {tuple(mask.shape)}")
-                else:
-                    vm = None
+                # if mask is not None:
+                #     if mask.dim() == 3:
+                #         vm = mask
+                #     elif mask.dim() == 4 and mask.shape[1] == 1:
+                #         vm = mask[:, 0]
+                #     else:
+                #         raise ValueError(f"mask must be (B,H,W) or (B,1,H,W), got {tuple(mask.shape)}")
+                # else:
+                #     vm = None
+                # print(pred_ref.shape)
+                vm = mask[:, 0, :, :] if mask is not None else None
+                # print(vm.shape if vm is not None else None)
 
                 loss, parts = combined_mirror_geometry_loss(
                     pred_normals=pred_ref,

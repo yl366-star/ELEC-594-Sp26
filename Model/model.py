@@ -46,17 +46,31 @@ class Up(nn.Module):
         return self.conv(x)
 
 class PoseMLP(nn.Module):
-    def __init__(self, in_dim=6, out_dim=64):
+    def __init__(self, in_dim=6, out_dim=64, num_frames=4):
         super().__init__()
-        self.net = nn.Sequential(
+        self.net1 = nn.Sequential(
             nn.Linear(in_dim, out_dim),
             nn.ReLU(inplace=True),
             nn.Linear(out_dim, out_dim),
             nn.ReLU(inplace=True),
         )
 
+        self.net2 = nn.Sequential(
+            nn.Linear(num_frames, num_frames * 2),
+            nn.ReLU(inplace=True),
+            nn.Linear(num_frames * 2, 1),
+            nn.ReLU(inplace=True),
+        )
+
     def forward(self, pose):
-        return self.net(pose)
+        B, N, D = pose.shape
+        p = pose.reshape(B*N, D)
+        p = self.net1(p)  
+        p = p.reshape(B, N, -1)
+        p = p.permute(0, 2, 1)
+        p = self.net2(p)
+        p = p.squeeze(-1)
+        return p
 
 class FlowEncoder(nn.Module):
     def __init__(self, in_ch=2, out_ch=64, norm=True):
@@ -77,7 +91,7 @@ class FlowEncoder(nn.Module):
 class UNetMultiFrameNormals(nn.Module):
     def __init__(
         self,
-        num_frames=3,
+        num_frames=4,
         in_rgb_ch=3,
         use_mask=True,
         use_pose=False,
@@ -98,7 +112,7 @@ class UNetMultiFrameNormals(nn.Module):
         self.use_flow = use_flow
         self.fuse_mask_mode = fuse_mask_mode
 
-        pose_dim = (num_frames - 1) * 6  # assuming 6-DoF pose for each frame
+        pose_dim = 6  # assuming 6-DoF pose for each frame
 
         in_ch = in_rgb_ch * num_frames + (num_frames if use_mask else 0)
 
@@ -108,13 +122,14 @@ class UNetMultiFrameNormals(nn.Module):
         self.down3 = Down(base_ch * 4, base_ch * 8, norm=norm)
         factor = 2 if bilinear else 1
         self.down4 = Down(base_ch * 8, (base_ch * 16) // factor, norm=norm)
+        self.pose_embed_ch = pose_embed_ch
 
         bottleneck_ch = (base_ch * 16) // factor
         extra_ch = 0
 
         if use_pose:
             self.pose_mlp = PoseMLP(in_dim=pose_dim, out_dim=pose_embed_ch)
-            extra_ch += pose_embed_ch
+            extra_ch += pose_embed_ch 
 
         flow_in_ch = 2 * (num_frames - 1)
 
@@ -123,7 +138,7 @@ class UNetMultiFrameNormals(nn.Module):
             extra_ch += flow_embed_ch
 
         if use_mask:
-            extra_ch += 1
+            extra_ch += num_frames
 
         self.bottleneck_fuse = ConvBlock(bottleneck_ch + extra_ch, bottleneck_ch, norm=norm)
 
@@ -180,11 +195,11 @@ class UNetMultiFrameNormals(nn.Module):
         return torch.clamp(mcat.max(dim=1, keepdim=True).values, 0.0, 1.0)
 
     def forward(self, rgb_frames, masks=None, pose=None, flow=None):
-        x = self._pack_frames(rgb_frames)  # (B, 3*num_frames, H, W)
+        x = rgb_frames  # (B, 3*num_frames, H, W)
         H, W = x.shape[-2], x.shape[-1]
 
         if self.use_mask:
-            mcat = self._pack_masks(masks, (H, W))  # (B, num_frames, H, W)
+            mcat = masks  # (B, num_frames, H, W)
             x = torch.cat([x, mcat], dim=1)
 
         x1 = self.inc(x)
@@ -194,19 +209,14 @@ class UNetMultiFrameNormals(nn.Module):
         x5 = self.down4(x4)
 
         fuse_list = [x5]
+        
 
         if self.use_pose:
             if pose is None:
                 raise ValueError("pose is required when use_pose=True")
-            if pose.dim() == 2:
-                p = self.pose_mlp(pose).unsqueeze(-1).unsqueeze(-1)
-                p = p.expand(-1, -1, x5.shape[-2], x5.shape[-1])
-            elif pose.dim() == 4:
-                p = pose
-                if p.shape[-2:] != x5.shape[-2:]:
-                    p = self._downsample_to(p, x5.shape[-2:])
-            else:
-                raise ValueError("pose must be (B,pose_dim) or (B,C,H,W)")
+            
+            p = self.pose_mlp(pose)  # (B, pose_embed_ch, num_frames-1)
+            p = p.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, x5.shape[-2], x5.shape[-1])
             fuse_list.append(p)
 
         if self.use_flow:
@@ -220,10 +230,13 @@ class UNetMultiFrameNormals(nn.Module):
             fuse_list.append(f)
 
         if self.use_mask:
-            mb = self._fuse_mask_for_bottleneck(mcat)
+            mb = mcat
             if mb.shape[-2:] != x5.shape[-2:]:
                 mb = self._downsample_to(mb, x5.shape[-2:])
             fuse_list.append(mb)
+
+        # for i in range(0, len(fuse_list)):
+        #     print(f"fuse_list[{i}] shape: {fuse_list[i].shape}")
 
         xb = torch.cat(fuse_list, dim=1)
         xb = self.bottleneck_fuse(xb)

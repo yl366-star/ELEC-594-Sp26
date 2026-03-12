@@ -121,7 +121,7 @@ class Mirror3DDataset(Dataset):
         rgb_frames = torch.cat(I, dim=0)
 
         # Mask (id == 10)
-        seg = [torch.from_numpy(d["instance_segmaps"].astype(np.int64)) for d in data]
+        seg = [torch.from_numpy(d["instance_segmaps"].astype(np.int64)).unsqueeze(0) for d in data]
         seg = torch.cat(seg, dim=0)  # (num_frames,H,W)
         mask = (seg == 10).float()  # (num_frames,H,W)
         mask = self._resize(mask, mode="nearest")
