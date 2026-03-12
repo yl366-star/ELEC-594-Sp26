@@ -77,14 +77,12 @@ class FlowEncoder(nn.Module):
 class UNetMultiFrameNormals(nn.Module):
     def __init__(
         self,
-        num_frames=1,
+        num_frames=3,
         in_rgb_ch=3,
         use_mask=True,
         use_pose=False,
-        pose_dim=6,
         pose_embed_ch=64,
         use_flow=False,
-        flow_in_ch=2,
         flow_embed_ch=64,
         base_ch=64,
         bilinear=True,
@@ -99,6 +97,8 @@ class UNetMultiFrameNormals(nn.Module):
         self.use_pose = use_pose
         self.use_flow = use_flow
         self.fuse_mask_mode = fuse_mask_mode
+
+        pose_dim = (num_frames - 1) * 6  # assuming 6-DoF pose for each frame
 
         in_ch = in_rgb_ch * num_frames + (num_frames if use_mask else 0)
 
@@ -115,6 +115,8 @@ class UNetMultiFrameNormals(nn.Module):
         if use_pose:
             self.pose_mlp = PoseMLP(in_dim=pose_dim, out_dim=pose_embed_ch)
             extra_ch += pose_embed_ch
+
+        flow_in_ch = 2 * (num_frames - 1)
 
         if use_flow:
             self.flow_enc = FlowEncoder(in_ch=flow_in_ch, out_ch=flow_embed_ch, norm=norm)

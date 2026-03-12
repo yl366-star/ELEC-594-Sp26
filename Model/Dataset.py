@@ -15,7 +15,7 @@ import cv2
 
 
 class Mirror3DDataset(Dataset):
-    def __init__(self, DIR, target_size=(336, 336), is_train=True, num_frames=2):
+    def __init__(self, DIR, target_size=(336, 336), is_train=True, num_frames=5):
         super().__init__()
         self.scene_dirs = sorted(
             [os.path.join(DIR, d) for d in os.listdir(DIR) if os.path.isdir(os.path.join(DIR, d))]
@@ -103,7 +103,7 @@ class Mirror3DDataset(Dataset):
             raise IndexError("Need at least 2 frames per scene")
 
         if self.is_train:
-            i = random.randint(0, len(files)-2)
+            i = random.randint(0, len(files)-self.num_frames)
         else:
             i = 0
         
@@ -135,7 +135,7 @@ class Mirror3DDataset(Dataset):
         normal = F.normalize(normal, p=2, dim=0)
 
         # Flow (prev -> curr)
-        flow = [torch.from_numpy(d["flow_fwd"].astype(np.float32)) for d in data]
+        flow = [torch.from_numpy(d["flow_fwd"].astype(np.float32)) for d in data[:-1]]
         flow = torch.cat(flow, dim=0)  # (num_frames,H,W,2)
         if flow.ndim == 3 and flow.shape[-1] == 2:
             flow = flow.permute(2,0,1)
