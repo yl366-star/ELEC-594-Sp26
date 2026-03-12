@@ -102,10 +102,9 @@ class Mirror3DDataset(Dataset):
         if len(files) < 2:
             raise IndexError("Need at least 2 frames per scene")
 
-        if self.is_train:
-            i = random.randint(0, len(files)-self.num_frames)
-        else:
-            i = 0
+
+        start_idx = random.randint(0, len(files)-self.num_frames - 1)
+
         
         def load_rgb(data):
             img = cv2.imdecode(data["colors"], cv2.IMREAD_COLOR)
@@ -114,7 +113,7 @@ class Mirror3DDataset(Dataset):
             return torch.from_numpy(img).permute(2,0,1).float()/255.0
 
         data = []
-        for i in range(idx, idx+self.num_frames):
+        for i in range(start_idx, start_idx+self.num_frames):
             data.append(np.load(files[i]))
 
         I = [load_rgb(d) for d in data]
@@ -142,7 +141,7 @@ class Mirror3DDataset(Dataset):
         flow = self._resize(flow, mode="bilinear", is_flow=True)
 
         T = [self._parse_cam2world(d["cam_states"]) for d in data]
-        print(len(T))
+        # print(len(T))
         pose = [self._relative_se3(T[i], T[i+1]) for i in range(len(T)-1)]
         pose = torch.stack(pose, dim=0)
 
