@@ -1,51 +1,50 @@
 import torch
 import torch.nn.functional as F
 
-def _normalize_normals(n):
-    return F.normalize(n, p=2, dim=-1, eps=1e-6)
+
+def _normalize_normals(n, eps=1e-6):
+    B, H, W, NC = n.shape
+    n = n.reshape(B, H, W, -1, 3)
+    n = F.normalize(n, p=2, dim=-1, eps=eps)
+    return n.reshape(B, H, W, NC)
+
 
 def _erode_mask(mask, k=1):
     if mask is None:
         return None
-    m = mask
-    if m.dim() == 3:
-        m = m.unsqueeze(1)
-    m = m.float()
+    m = mask.permute(0, 3, 1, 2).float()
     for _ in range(max(0, int(k))):
-        m = F.max_pool2d(m, kernel_size=3, stride=1, padding=1)
-        m = 1.0 - m
-        m = F.max_pool2d(m, kernel_size=3, stride=1, padding=1)
-        m = 1.0 - m
+        m = 1.0 - F.max_pool2d(1.0 - m, kernel_size=3, stride=1, padding=1)
     m = (m > 0.5).float()
-    m = m.squeeze(1)
-    return m
+    return m.permute(0, 2, 3, 1)
+
 
 def charbonnier(x, eps=1e-3):
     return torch.sqrt(x * x + eps * eps)
 
-def normal_cosine_loss(pred_normals, gt_normals, valid_mask=None, border=1):
-    pred_normals = _normalize_normals(pred_normals)
-    gt_normals = _normalize_normals(gt_normals)
-    if border > 0:
-        pred_normals = pred_normals[:, border:-border, border:-border, :]
-        gt_normals = gt_normals[:, border:-border, border:-border, :]
-        if valid_mask is not None:
-            valid_mask = valid_mask[:, border:-border, border:-border]
 
-    cos = torch.sum(pred_normals * gt_normals, dim=-1).clamp(-1.0, 1.0)
+def normal_cosine_loss(pred_normals, gt_normals, valid_mask=None):
+    pred = _normalize_normals(pred_normals).reshape(pred_normals.shape[0], pred_normals.shape[1], pred_normals.shape[2], -1, 3)
+    gt = _normalize_normals(gt_normals).reshape(gt_normals.shape[0], gt_normals.shape[1], gt_normals.shape[2], -1, 3)
+
+    cos = torch.sum(pred * gt, dim=-1)
     loss = 1.0 - cos
 
     if valid_mask is not None:
-        loss = loss * valid_mask
-        return torch.sum(loss) / (torch.sum(valid_mask) + 1e-6)
+        vm = valid_mask.float()
+        return torch.sum(loss * vm) / (torch.sum(vm) + 1e-6)
     return torch.mean(loss)
 
-def _compute_weingarten(normals):
-    nx = (normals[:, 1:-1, 2:, :] - normals[:, 1:-1, :-2, :]) * 0.5
-    ny = (normals[:, 2:, 1:-1, :] - normals[:, :-2, 1:-1, :]) * 0.5
-    n = normals[:, 1:-1, 1:-1, :]
 
-    I = torch.eye(3, device=normals.device, dtype=normals.dtype).view(1, 1, 1, 3, 3)
+def _compute_weingarten(normals):
+    B, H, W, NC = normals.shape
+    normals = normals.reshape(B, H, W, -1, 3)
+
+    nx = 0.5 * (normals[:, 1:-1, 2:, :, :] - normals[:, 1:-1, :-2, :, :])
+    ny = 0.5 * (normals[:, 2:, 1:-1, :, :] - normals[:, :-2, 1:-1, :, :])
+    n = normals[:, 1:-1, 1:-1, :, :]
+
+    I = torch.eye(3, device=normals.device, dtype=normals.dtype).view(1, 1, 1, 1, 3, 3)
     n_vec = n.unsqueeze(-1)
     proj = I - torch.matmul(n_vec, n_vec.transpose(-1, -2))
 
@@ -57,50 +56,51 @@ def _compute_weingarten(normals):
     W21 = -torch.sum(ny_t * nx, dim=-1)
     W22 = -torch.sum(ny_t * ny, dim=-1)
 
-    W = torch.stack([torch.stack([W11, W12], dim=-1),
-                     torch.stack([W21, W22], dim=-1)], dim=-2)
+    W = torch.stack(
+        [
+            torch.stack([W11, W12], dim=-1),
+            torch.stack([W21, W22], dim=-1),
+        ],
+        dim=-2,
+    )
     return W
 
-def weingarten_loss(pred_normals, gt_normals, valid_mask=None, eps=1e-3, erode_k=1):
-    pred_normals = _normalize_normals(pred_normals)
-    gt_normals = _normalize_normals(gt_normals)
 
-    Wp = _compute_weingarten(pred_normals)
-    Wg = _compute_weingarten(gt_normals)
+def weingarten_loss(pred_normals, gt_normals, valid_mask=None, eps=1e-3, erode_k=1):
+    pred = _normalize_normals(pred_normals)
+    gt = _normalize_normals(gt_normals)
+
+    Wp = _compute_weingarten(pred)
+    Wg = _compute_weingarten(gt)
 
     diff = Wp - Wg
     loss = charbonnier(diff, eps=eps).sum(dim=(-1, -2))
 
     if valid_mask is not None:
-        vm = valid_mask
-        # print(loss.shape, vm.shape)
-        vm = _erode_mask(vm, k=erode_k)
-        # print(loss.shape, vm.shape)
-        vm = vm[:, 1:-1, 1:-1]
-        loss = loss * vm
-        return torch.sum(loss) / (torch.sum(vm) + 1e-6)
+        vm = _erode_mask(valid_mask, k=erode_k)
+        vm = vm[:, 1:-1, 1:-1, :]
+        return torch.sum(loss * vm) / (torch.sum(vm) + 1e-6)
     return torch.mean(loss)
 
+
 def integrability_loss(pred_normals, valid_mask=None, eps=1e-3, erode_k=1):
-    n = _normalize_normals(pred_normals)
+    n = _normalize_normals(pred_normals).reshape(pred_normals.shape[0], pred_normals.shape[1], pred_normals.shape[2], -1, 3)
 
     n_x = n[..., 0]
     n_y = n[..., 1]
 
-    dx_ny = (n_y[:, 1:-1, 2:] - n_y[:, 1:-1, :-2]) * 0.5
-    dy_nx = (n_x[:, 2:, 1:-1] - n_x[:, :-2, 1:-1]) * 0.5
+    dx_ny = 0.5 * (n_y[:, 1:-1, 2:, :] - n_y[:, 1:-1, :-2, :])
+    dy_nx = 0.5 * (n_x[:, 2:, 1:-1, :] - n_x[:, :-2, 1:-1, :])
 
     resid = dx_ny - dy_nx
     loss = charbonnier(resid, eps=eps)
 
     if valid_mask is not None:
-        vm = valid_mask
-        vm = _erode_mask(vm, k=erode_k)
-        # print(loss.shape, vm.shape)
-        vm = vm[:, 1:-1, 1:-1]
-        loss = loss * vm
-        return torch.sum(loss) / (torch.sum(vm) + 1e-6)
+        vm = _erode_mask(valid_mask, k=erode_k)
+        vm = vm[:, 1:-1, 1:-1, :]
+        return torch.sum(loss * vm) / (torch.sum(vm) + 1e-6)
     return torch.mean(loss)
+
 
 def combined_mirror_geometry_loss(
     pred_normals,
@@ -111,9 +111,17 @@ def combined_mirror_geometry_loss(
     w_integrability=0.0,
     weingarten_eps=1e-3,
     integrability_eps=1e-3,
-    mask_erode_k=1
+    mask_erode_k=1,
 ):
-    ln = normal_cosine_loss(pred_normals, gt_normals, valid_mask=valid_mask, border=1)
+    if valid_mask is not None:
+        vm3 = valid_mask.unsqueeze(-1)
+        pred_normals = pred_normals.reshape(pred_normals.shape[0], pred_normals.shape[1], pred_normals.shape[2], -1, 3)
+        gt_normals = gt_normals.reshape(gt_normals.shape[0], gt_normals.shape[1], gt_normals.shape[2], -1, 3)
+
+        pred_normals = (pred_normals * vm3).reshape(pred_normals.shape[0], pred_normals.shape[1], pred_normals.shape[2], -1)
+        gt_normals = (gt_normals * vm3).reshape(gt_normals.shape[0], gt_normals.shape[1], gt_normals.shape[2], -1)
+
+    ln = normal_cosine_loss(pred_normals, gt_normals, valid_mask=valid_mask)
     lw = weingarten_loss(pred_normals, gt_normals, valid_mask=valid_mask, eps=weingarten_eps, erode_k=mask_erode_k)
     li = integrability_loss(pred_normals, valid_mask=valid_mask, eps=integrability_eps, erode_k=mask_erode_k)
 

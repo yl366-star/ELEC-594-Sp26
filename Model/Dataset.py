@@ -57,8 +57,8 @@ class Mirror3DDataset(Dataset):
         return torch.from_numpy(np.concatenate([w,t], axis=0).astype(np.float32))
 
     def _resize(self, tensor, mode="bilinear", is_flow=False):
-        if tensor.ndim == 2:
-            tensor = tensor.unsqueeze(0)
+        if tensor.ndim < 2:
+            raise ValueError(f"tensor.ndim must be >= 2, got {tensor.ndim}")
 
         orig_h, orig_w = tensor.shape[-2:]
         tgt_h, tgt_w = self.target_size
@@ -66,20 +66,30 @@ class Mirror3DDataset(Dataset):
         if (orig_h, orig_w) == (tgt_h, tgt_w):
             return tensor
 
-        x = tensor.unsqueeze(0)
+        if tensor.ndim == 2:
+            x = tensor[None, None, ...]
+            num_channels = 1
+            prefix_shape = ()
+        else:
+            num_channels = tensor.shape[-3]
+            prefix_shape = tensor.shape[:-3]
+            x = tensor.reshape(-1, num_channels, orig_h, orig_w)
 
         if mode == "nearest":
             x = F.interpolate(x, size=self.target_size, mode="nearest")
         else:
             x = F.interpolate(x, size=self.target_size, mode="bilinear", align_corners=False)
 
-        x = x.squeeze(0)
-
         if is_flow:
-            x[0] *= tgt_w / orig_w
-            x[1] *= tgt_h / orig_h
+            if num_channels < 2:
+                raise ValueError("flow tensor must have at least 2 channels")
+            x[:, 0] *= tgt_w / orig_w
+            x[:, 1] *= tgt_h / orig_h
 
-        return x
+        if tensor.ndim == 2:
+            return x[0, 0]
+
+        return x.reshape(*prefix_shape, num_channels, tgt_h, tgt_w)
     def _parse_cam2world(self, cam_states):
         if isinstance(cam_states, np.ndarray):
             cam_states = cam_states.item()
@@ -127,18 +137,19 @@ class Mirror3DDataset(Dataset):
         mask = self._resize(mask, mode="nearest")
 
         # Normal GT (current frame)
-        normal = [torch.from_numpy(d["normals"].astype(np.float32)) for d in data]
+        normal = [torch.from_numpy(d["normals"].astype(np.float32)).unsqueeze(0) for d in data]
         normal = torch.cat(normal, dim=0)  # (num_frames,H,W,3)
-        normal = normal.permute(2,0,1)
+        # print(normal.shape)         
+        normal = normal.permute(0, 3, 1, 2)        # (num_frames, 3, H, W)
         normal = self._resize(normal, mode="bilinear")
-        normal = F.normalize(normal, p=2, dim=0)
+        normal = F.normalize(normal, p=2, dim=1)
+        normal = normal.reshape(normal.shape[0] * normal.shape[1], normal.shape[2], normal.shape[3])
 
         # Flow (prev -> curr)
-        flow = [torch.from_numpy(d["flow_fwd"].astype(np.float32)) for d in data[:-1]]
+        flow = [torch.from_numpy(d["flow_fwd"].astype(np.float32)).unsqueeze(0) for d in data[:-1]]
         flow = torch.cat(flow, dim=0)  # (num_frames,H,W,2)
-        if flow.ndim == 3 and flow.shape[-1] == 2:
-            flow = flow.permute(2,0,1)
         flow = self._resize(flow, mode="bilinear", is_flow=True)
+        flow = flow.reshape(flow.shape[0] * flow.shape[1], flow.shape[2], flow.shape[3])
 
         T = [self._parse_cam2world(d["cam_states"]) for d in data]
         # print(len(T))

@@ -192,12 +192,14 @@ def train_main():
         total_li = 0.0
         count = 0
 
-        for it, batch in enumerate(loader):
+        for it, batch in tqdm.tqdm(enumerate(loader), total=len(loader), desc="Train" if train else "Val"):
             batch = _move_to_device(batch, device)
 
             rgb = batch["rgb_frames"]
             gt = batch["gt_normals"]
             mask = batch["mask"] if use_mask else None
+
+            # print(gt.shape)
 
             if args.num_frames == 1:
                 if rgb.dim() != 4 or rgb.shape[1] < 3:
@@ -218,12 +220,12 @@ def train_main():
                 pred_f = _reshape_pred_to_frames(pred, num_frames=max(1, args.num_frames))
                 pred_ref = _select_ref_frame(pred_f, ref_idx=max(0, args.num_frames - 1))
 
-                if gt.dim() == 4 and gt.shape[1] == 3:
-                    gt_bhwc = gt.permute(0, 2, 3, 1).contiguous()
-                elif gt.dim() == 4 and gt.shape[-1] == 3:
-                    gt_bhwc = gt.contiguous()
-                else:
-                    raise ValueError(f"gt_normals must be (B,3,H,W) or (B,H,W,3), got {tuple(gt.shape)}")
+                # if gt.dim() == 4 and gt.shape[1] == 3:
+                #     gt_bhwc = gt.permute(0, 2, 3, 1).contiguous()
+                # elif gt.dim() == 4 and gt.shape[-1] == 3:
+                #     gt_bhwc = gt.contiguous()
+                # else:
+                #     raise ValueError(f"gt_normals must be (B,3,H,W) or (B,H,W,3), got {tuple(gt.shape)}")
 
                 # if mask is not None:
                 #     if mask.dim() == 3:
@@ -235,11 +237,13 @@ def train_main():
                 # else:
                 #     vm = None
                 # print(pred_ref.shape)
-                vm = mask[:, 0, :, :] if mask is not None else None
+                vm = mask[:, :, :, :].permute(0,2,3,1) if mask is not None else None
                 # print(vm.shape if vm is not None else None)
 
+                gt_bhwc = gt.permute(0, 2, 3, 1).contiguous() if gt.dim() == 4 else gt.contiguous()
+
                 loss, parts = combined_mirror_geometry_loss(
-                    pred_normals=pred_ref,
+                    pred_normals=pred,
                     gt_normals=gt_bhwc,
                     valid_mask=vm,
                     w_normal=float(args.w_normal),
