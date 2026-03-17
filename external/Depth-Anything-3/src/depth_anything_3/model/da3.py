@@ -104,7 +104,7 @@ class DepthAnything3Net(nn.Module):
         intrinsics: torch.Tensor | None = None,
         export_feat_layers: list[int] | None = [],
         infer_gs: bool = False,
-        use_ray_pose: bool = False,
+        use_ray_pose: bool = True,
         ref_view_strategy: str = "saddle_balanced",
     ) -> Dict[str, torch.Tensor]:
         """

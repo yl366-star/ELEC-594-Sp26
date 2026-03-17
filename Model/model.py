@@ -1,251 +1,387 @@
 import torch
 import torch.nn as nn
+from depth_anything_3.api import DepthAnything3
+
+
+
+import math
+import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
-class ConvBlock(nn.Module):
-    def __init__(self, in_ch, out_ch, norm=True):
+
+class ConvGNAct(nn.Module):
+    def __init__(self, in_ch, out_ch, k=3, s=1, p=1, groups=8):
         super().__init__()
-        layers = [nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)]
-        if norm:
-            layers.append(nn.InstanceNorm2d(out_ch))
-        layers.append(nn.ReLU(inplace=True))
-        layers += [nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False)]
-        if norm:
-            layers.append(nn.InstanceNorm2d(out_ch))
-        layers.append(nn.ReLU(inplace=True))
-        self.net = nn.Sequential(*layers)
+        g = min(groups, out_ch)
+        while out_ch % g != 0 and g > 1:
+            g -= 1
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=k, stride=s, padding=p, bias=False),
+            nn.GroupNorm(g, out_ch),
+            nn.GELU(),
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class ResBlock(nn.Module):
+    def __init__(self, ch, groups=8):
+        super().__init__()
+        g = min(groups, ch)
+        while ch % g != 0 and g > 1:
+            g -= 1
+        self.conv1 = nn.Conv2d(ch, ch, 3, 1, 1, bias=False)
+        self.norm1 = nn.GroupNorm(g, ch)
+        self.conv2 = nn.Conv2d(ch, ch, 3, 1, 1, bias=False)
+        self.norm2 = nn.GroupNorm(g, ch)
+        self.act = nn.GELU()
+
+    def forward(self, x):
+        y = self.conv1(x)
+        y = self.norm1(y)
+        y = self.act(y)
+        y = self.conv2(y)
+        y = self.norm2(y)
+        return self.act(x + y)
+
+
+class CameraWeightedFusion(nn.Module):
+    def __init__(self, cam_dim, feat_dim):
+        super().__init__()
+        self.q_proj = nn.Linear(cam_dim, feat_dim)
+        self.k_proj = nn.Linear(cam_dim, feat_dim)
+        self.v_proj = nn.Linear(cam_dim, feat_dim)
+        self.out_proj = nn.Linear(feat_dim, feat_dim)
+        self.scale = feat_dim ** -0.5
+
+    def forward(self, x, cam_tokens, ref_idx=0):
+        b, n, c, h, w = x.shape
+        ref_cam = cam_tokens[:, ref_idx]
+        q = self.q_proj(ref_cam).unsqueeze(1)
+        k = self.k_proj(cam_tokens)
+        v = self.v_proj(cam_tokens)
+        attn = torch.softmax(torch.matmul(q, k.transpose(-1, -2)) * self.scale, dim=-1)
+        weights = attn.squeeze(1)
+        x_fused = (x * weights[:, :, None, None, None]).sum(dim=1)
+        cam_ctx = torch.matmul(attn, v).squeeze(1)
+        cam_ctx = self.out_proj(cam_ctx)
+        return x_fused, cam_ctx, weights
+
+
+class CameraFiLM(nn.Module):
+    def __init__(self, cam_dim, feat_dim):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(cam_dim, feat_dim * 2),
+            nn.GELU(),
+            nn.Linear(feat_dim * 2, feat_dim * 2),
+        )
+
+    def forward(self, x, cam_ctx):
+        gamma, beta = self.mlp(cam_ctx).chunk(2, dim=-1)
+        gamma = gamma.unsqueeze(-1).unsqueeze(-1)
+        beta = beta.unsqueeze(-1).unsqueeze(-1)
+        return x * (1.0 + gamma) + beta
+
+
+class TokenMapProjector(nn.Module):
+    def __init__(self, in_dim, out_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_dim, out_dim, 1, bias=False),
+            nn.GroupNorm(8 if out_dim % 8 == 0 else 1, out_dim),
+            nn.GELU(),
+            ResBlock(out_dim),
+        )
 
     def forward(self, x):
         return self.net(x)
 
-class Down(nn.Module):
-    def __init__(self, in_ch, out_ch, norm=True):
+
+class ScaleFusion(nn.Module):
+    def __init__(self, num_scales, dim):
         super().__init__()
-        self.pool = nn.MaxPool2d(2)
-        self.block = ConvBlock(in_ch, out_ch, norm=norm)
-
-    def forward(self, x):
-        return self.block(self.pool(x))
-
-class Up(nn.Module):
-    def __init__(self, in_ch, skip_ch, out_ch, norm=True, bilinear=True):
-        super().__init__()
-        self.bilinear = bilinear
-        if bilinear:
-            self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
-            self.conv = ConvBlock(in_ch + skip_ch, out_ch, norm=norm)
-        else:
-            self.up = nn.ConvTranspose2d(in_ch, in_ch, 2, stride=2)
-            self.conv = ConvBlock(in_ch + skip_ch, out_ch, norm=norm)
-
-    def forward(self, x, skip):
-        x = self.up(x)
-        if x.shape[-2:] != skip.shape[-2:]:
-            x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
-        x = torch.cat([skip, x], dim=1)
-        return self.conv(x)
-
-class PoseMLP(nn.Module):
-    def __init__(self, in_dim=6, out_dim=64, num_frames=4):
-        super().__init__()
-        self.net1 = nn.Sequential(
-            nn.Linear(in_dim, out_dim),
-            nn.ReLU(inplace=True),
-            nn.Linear(out_dim, out_dim),
-            nn.ReLU(inplace=True),
+        self.weight_mlp = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.GELU(),
+            nn.Linear(dim, 1),
         )
-
-        self.net2 = nn.Sequential(
-            nn.Linear(num_frames, num_frames * 2),
-            nn.ReLU(inplace=True),
-            nn.Linear(num_frames * 2, 1),
-            nn.ReLU(inplace=True),
+        self.post = nn.Sequential(
+            ConvGNAct(dim, dim, 3, 1, 1),
+            ResBlock(dim),
         )
+        self.num_scales = num_scales
+        self.dim = dim
 
-    def forward(self, pose):
-        B, N, D = pose.shape
-        p = pose.reshape(B*N, D)
-        p = self.net1(p)  
-        p = p.reshape(B, N, -1)
-        p = p.permute(0, 2, 1)
-        p = self.net2(p)
-        p = p.squeeze(-1)
-        return p
+    def forward(self, feats, cam_ctxs):
+        score_list = []
+        for ctx in cam_ctxs:
+            score_list.append(self.weight_mlp(ctx))
+        scores = torch.cat(score_list, dim=1)
+        weights = torch.softmax(scores, dim=1)
+        fused = 0.0
+        for i, feat in enumerate(feats):
+            fused = fused + feat * weights[:, i].view(-1, 1, 1, 1)
+        fused = self.post(fused)
+        return fused, weights
 
-class FlowEncoder(nn.Module):
-    def __init__(self, in_ch=2, out_ch=64, norm=True):
+
+class UpsampleHead(nn.Module):
+    def __init__(self, in_dim, mid_dim=128, out_ch=3):
         super().__init__()
-        layers = [nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)]
-        if norm:
-            layers.append(nn.InstanceNorm2d(out_ch))
-        layers.append(nn.ReLU(inplace=True))
-        layers += [nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False)]
-        if norm:
-            layers.append(nn.InstanceNorm2d(out_ch))
-        layers.append(nn.ReLU(inplace=True))
-        self.net = nn.Sequential(*layers)
+        self.block24 = nn.Sequential(
+            ConvGNAct(in_dim, in_dim, 3, 1, 1),
+            ResBlock(in_dim),
+        )
+        self.block48 = nn.Sequential(
+            ConvGNAct(in_dim, mid_dim, 3, 1, 1),
+            ResBlock(mid_dim),
+        )
+        self.block96 = nn.Sequential(
+            ConvGNAct(mid_dim, mid_dim, 3, 1, 1),
+            ResBlock(mid_dim),
+        )
+        self.block192 = nn.Sequential(
+            ConvGNAct(mid_dim, mid_dim // 2, 3, 1, 1),
+            ResBlock(mid_dim // 2),
+        )
+        self.out_conv = nn.Conv2d(mid_dim // 2, out_ch, 1)
 
-    def forward(self, flow):
-        return self.net(flow)
+    def forward(self, x, out_size=None):
+        x = self.block24(x)
+        x = F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
+        x = self.block48(x)
+        x = F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
+        x = self.block96(x)
+        x = F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
+        x = self.block192(x)
+        if out_size is not None:
+            x = F.interpolate(x, size=out_size, mode="bilinear", align_corners=False)
+        x = self.out_conv(x)
+        x = F.normalize(x, dim=1)
+        return x
 
-class UNetMultiFrameNormals(nn.Module):
+
+class DA3SameResDecoder(nn.Module):
     def __init__(
         self,
-        num_frames=4,
-        in_rgb_ch=3,
-        use_mask=True,
-        use_pose=False,
-        pose_embed_ch=64,
-        use_flow=False,
-        flow_embed_ch=64,
-        base_ch=64,
-        bilinear=True,
-        norm=True,
-        fuse_mask_mode="ref",  # "ref" or "union"
+        token_dim=2048,
+        cam_dim=2048,
+        inner_dim=256,
+        num_scales=4,
+        out_ch=3,
     ):
         super().__init__()
-        assert num_frames >= 1
-        assert fuse_mask_mode in ["ref", "union"]
-        self.num_frames = num_frames
-        self.use_mask = use_mask
-        self.use_pose = use_pose
-        self.use_flow = use_flow
-        self.fuse_mask_mode = fuse_mask_mode
+        self.num_scales = num_scales
 
-        pose_dim = 6  # assuming 6-DoF pose for each frame
+        self.projectors = nn.ModuleList([
+            TokenMapProjector(token_dim, inner_dim) for _ in range(num_scales)
+        ])
+        self.frame_fusers = nn.ModuleList([
+            CameraWeightedFusion(cam_dim, inner_dim) for _ in range(num_scales)
+        ])
+        self.films = nn.ModuleList([
+            CameraFiLM(inner_dim, inner_dim) for _ in range(num_scales)
+        ])
+        self.refine_per_scale = nn.ModuleList([
+            nn.Sequential(
+                ConvGNAct(inner_dim, inner_dim, 3, 1, 1),
+                ResBlock(inner_dim),
+            )
+            for _ in range(num_scales)
+        ])
 
-        in_ch = in_rgb_ch * num_frames + (num_frames if use_mask else 0)
+        self.scale_fusion = ScaleFusion(num_scales=num_scales, dim=inner_dim)
+        self.head = UpsampleHead(in_dim=inner_dim, mid_dim=128, out_ch=out_ch)
 
-        self.inc = ConvBlock(in_ch, base_ch, norm=norm)
-        self.down1 = Down(base_ch, base_ch * 2, norm=norm)
-        self.down2 = Down(base_ch * 2, base_ch * 4, norm=norm)
-        self.down3 = Down(base_ch * 4, base_ch * 8, norm=norm)
-        factor = 2 if bilinear else 1
-        self.down4 = Down(base_ch * 8, (base_ch * 16) // factor, norm=norm)
-        self.pose_embed_ch = pose_embed_ch
+    def _tokens_to_map(self, patch_tokens):
+        b, n, l, c = patch_tokens.shape
+        s = int(math.sqrt(l))
+        if s * s != l:
+            raise ValueError(f"patch token length {l} is not a square number")
+        x = patch_tokens.view(b * n, s, s, c).permute(0, 3, 1, 2).contiguous()
+        return x, b, n, s
 
-        bottleneck_ch = (base_ch * 16) // factor
-        extra_ch = 0
+    def _process_one_scale(self, feat_tuple, scale_idx, ref_idx=0):
+        patch_tokens, cam_tokens = feat_tuple
+        x, b, n, s = self._tokens_to_map(patch_tokens)
+        x = self.projectors[scale_idx](x)
+        c = x.shape[1]
+        x = x.view(b, n, c, s, s)
+        x, cam_ctx, frame_weights = self.frame_fusers[scale_idx](x, cam_tokens, ref_idx=ref_idx)
+        x = self.films[scale_idx](x, cam_ctx)
+        x = self.refine_per_scale[scale_idx](x)
+        return x, cam_ctx, frame_weights
 
-        if use_pose:
-            self.pose_mlp = PoseMLP(in_dim=pose_dim, out_dim=pose_embed_ch)
-            extra_ch += pose_embed_ch 
+    def forward(self, feats, out_size=None, ref_idx=0, return_aux=False):
+        if len(feats) < self.num_scales:
+            raise ValueError(f"expected at least {self.num_scales} scales, got {len(feats)}")
 
-        flow_in_ch = 2 * (num_frames - 1)
+        per_scale_feats = []
+        per_scale_cam_ctxs = []
+        per_scale_frame_weights = []
 
-        if use_flow:
-            self.flow_enc = FlowEncoder(in_ch=flow_in_ch, out_ch=flow_embed_ch, norm=norm)
-            extra_ch += flow_embed_ch
+        for i in range(self.num_scales):
+            x, cam_ctx, frame_weights = self._process_one_scale(feats[i], i, ref_idx=ref_idx)
+            per_scale_feats.append(x)
+            per_scale_cam_ctxs.append(cam_ctx)
+            per_scale_frame_weights.append(frame_weights)
 
-        if use_mask:
-            extra_ch += num_frames
+        fused, scale_weights = self.scale_fusion(per_scale_feats, per_scale_cam_ctxs)
+        pred = self.head(fused, out_size=out_size)
 
-        self.bottleneck_fuse = ConvBlock(bottleneck_ch + extra_ch, bottleneck_ch, norm=norm)
+        if return_aux:
+            return {
+                "pred": pred,
+                "fused_feat": fused,
+                "scale_weights": scale_weights,
+                "frame_weights": per_scale_frame_weights,
+                "per_scale_feats": per_scale_feats,
+            }
+        return pred
 
-        self.up1 = Up(bottleneck_ch, base_ch * 8, base_ch * 8 // factor, norm=norm, bilinear=bilinear)
-        self.up2 = Up(base_ch * 8 // factor, base_ch * 4, base_ch * 4 // factor, norm=norm, bilinear=bilinear)
-        self.up3 = Up(base_ch * 4 // factor, base_ch * 2, base_ch * 2 // factor, norm=norm, bilinear=bilinear)
-        self.up4 = Up(base_ch * 2 // factor, base_ch, base_ch, norm=norm, bilinear=bilinear)
+class FrozenDA3Encoder(nn.Module):
+    PATCH_SIZE = 14
 
-        self.outc = nn.Conv2d(base_ch, 3, 1)
+    def __init__(
+        self,
+        hf_name="depth-anything/da3-large",
+        device="cuda",
+        export_feat_layers=(5, 11, 17, 23),
+        use_camera_tokens=False,
+        ref_view_strategy="saddle_balanced",
+    ):
+        super().__init__()
 
-    def _to_1ch(self, m):
-        if m.dim() == 3:
-            return m.unsqueeze(1)
-        if m.dim() == 4 and m.shape[1] == 1:
-            return m
-        return m
+        full_model = DepthAnything3.from_pretrained(hf_name)
+        net = full_model.model
 
-    def _downsample_to(self, x, size_hw):
-        return F.interpolate(x, size=size_hw, mode="bilinear", align_corners=False)
+        self.backbone = net.backbone
+        self.cam_enc = net.cam_enc if use_camera_tokens else None
 
-    def _pack_frames(self, frames):
-        if isinstance(frames, (list, tuple)):
-            return torch.cat(frames, dim=1)
-        return frames
+        del net
+        del full_model
 
-    def _pack_masks(self, masks, rgb_shape_hw):
-        if masks is None:
-            raise ValueError("masks is required when use_mask=True")
+        self.export_feat_layers = list(export_feat_layers)
+        self.use_camera_tokens = use_camera_tokens
+        self.ref_view_strategy = ref_view_strategy
 
-        if isinstance(masks, (list, tuple)):
-            assert len(masks) == self.num_frames
-            ms = [self._to_1ch(m.float()) for m in masks]
-            ms = [F.interpolate(m, size=rgb_shape_hw, mode="nearest") if m.shape[-2:] != rgb_shape_hw else m for m in ms]
-            mcat = torch.cat(ms, dim=1)  # (B, num_frames, H, W)
-            return mcat
-        else:
-            m = masks
-            if m.dim() == 3:
-                m = m.unsqueeze(1)
-            if m.dim() != 4:
-                raise ValueError("masks must be list/tuple of (B,1,H,W) or a tensor (B,num_frames,H,W)/(B,1,H,W)")
-            if m.shape[-2:] != rgb_shape_hw:
-                m = F.interpolate(m.float(), size=rgb_shape_hw, mode="nearest")
-            if m.shape[1] == 1:
-                if self.num_frames > 1:
-                    m = m.repeat(1, self.num_frames, 1, 1)
-            else:
-                assert m.shape[1] == self.num_frames
-            return m.float()
+        self.backbone.eval()
+        for p in self.backbone.parameters():
+            p.requires_grad = False
 
-    def _fuse_mask_for_bottleneck(self, mcat):
-        if self.fuse_mask_mode == "ref":
-            return mcat[:, 0:1, ...]
-        return torch.clamp(mcat.max(dim=1, keepdim=True).values, 0.0, 1.0)
+        if self.cam_enc is not None:
+            self.cam_enc.eval()
+            for p in self.cam_enc.parameters():
+                p.requires_grad = False
 
-    def forward(self, rgb_frames, masks=None, pose=None, flow=None):
-        x = rgb_frames  # (B, 3*num_frames, H, W)
-        H, W = x.shape[-2], x.shape[-1]
+        self.to(device)
 
-        if self.use_mask:
-            mcat = masks  # (B, num_frames, H, W)
-            x = torch.cat([x, mcat], dim=1)
+    @torch.no_grad()
+    def forward(
+        self,
+        x,
+        extrinsics=None,
+        intrinsics=None,
+        return_aux=True,
+    ):
+        cam_token = None
 
-        x1 = self.inc(x)
-        x2 = self.down1(x1)
-        x3 = self.down2(x2)
-        x4 = self.down3(x3)
-        x5 = self.down4(x4)
+        if self.use_camera_tokens:
+            assert extrinsics is not None and intrinsics is not None
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                cam_token = self.cam_enc(extrinsics, intrinsics, x.shape[-2:])
 
-        fuse_list = [x5]
-        
+        feats, aux_feats = self.backbone(
+            x,
+            cam_token=cam_token,
+            export_feat_layers=self.export_feat_layers,
+            ref_view_strategy=self.ref_view_strategy,
+        )
 
-        if self.use_pose:
-            if pose is None:
-                raise ValueError("pose is required when use_pose=True")
-            
-            p = self.pose_mlp(pose)  # (B, pose_embed_ch, num_frames-1)
-            p = p.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, x5.shape[-2], x5.shape[-1])
-            fuse_list.append(p)
+        if return_aux:
+            return feats, aux_feats
+        return feats
 
-        if self.use_flow:
-            if flow is None:
-                raise ValueError("flow is required when use_flow=True")
-            if flow.shape[-2:] != (H, W):
-                flow = F.interpolate(flow, size=(H, W), mode="bilinear", align_corners=False)
-            f = self.flow_enc(flow)
-            if f.shape[-2:] != x5.shape[-2:]:
-                f = self._downsample_to(f, x5.shape[-2:])
-            fuse_list.append(f)
 
-        if self.use_mask:
-            mb = mcat
-            if mb.shape[-2:] != x5.shape[-2:]:
-                mb = self._downsample_to(mb, x5.shape[-2:])
-            fuse_list.append(mb)
+def tokens_to_spatial_map(feat, H, W, patch_size=14):
+    if feat.dim() == 5:
+        B, N, L, C = feat.shape
+        h = H // patch_size
+        w = W // patch_size
+        feat = feat.reshape(B, N, h, w, C)
+        return feat
 
-        # for i in range(0, len(fuse_list)):
-        #     print(f"fuse_list[{i}] shape: {fuse_list[i].shape}")
+    if feat.dim() == 4:
+        B, L, C1, C2 = feat.shape
+        raise ValueError(f"Unexpected feature shape: {feat.shape}")
 
-        xb = torch.cat(fuse_list, dim=1)
-        xb = self.bottleneck_fuse(xb)
+    if feat.dim() == 3:
+        B, L, C = feat.shape
+        h = H // patch_size
+        w = W // patch_size
+        feat = feat.reshape(B, h, w, C)
+        return feat
 
-        x = self.up1(xb, x4)
-        x = self.up2(x, x3)
-        x = self.up3(x, x2)
-        x = self.up4(x, x1)
-        out = self.outc(x)
-        out = F.normalize(out, p=2, dim=1, eps=1e-6)
-        out = out.permute(0, 2, 3, 1)
-        return out
+    raise ValueError(f"Unsupported feature shape: {feat.shape}")
+
+class NormalEstimationModel(nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.encoder = FrozenDA3Encoder(**kwargs)
+        self.decoder = DA3SameResDecoder(
+            token_dim=2048,
+            cam_dim=2048,
+            inner_dim=256,
+            num_scales=4,
+            out_ch=3,
+        )
+
+    def forward(self, x, extrinsics=None, intrinsics=None):
+        feats, aux_feats = self.encoder(x, extrinsics=extrinsics, intrinsics=intrinsics, return_aux=True)
+        pred = self.decoder(feats, out_size=x.shape[-2:], ref_idx=0, return_aux=False)
+        return pred
+
+
+if __name__ == "__main__":
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    encoder = FrozenDA3Encoder(
+        hf_name="depth-anything/da3-large",
+        device=device,
+        export_feat_layers=(5, 11, 17, 23),
+        use_camera_tokens=False,
+        ref_view_strategy="saddle_balanced",
+    )
+
+    x = torch.randn(2, 2, 3, 336, 336).to(device)
+
+    decoder = DA3SameResDecoder(
+        token_dim=2048,
+        cam_dim=2048,
+        inner_dim=256,
+        num_scales=4,
+        out_ch=3,
+    ).to(device)
+
+    feats, aux_feats = encoder(x)
+    print(x.shape)
+
+    pred = decoder(feats, out_size=x.shape[-2:], ref_idx=0, return_aux=True)
+    print(pred["pred"].shape)   
+
+    x = torch.randn(2, 2, 3, 336, 336).to(device)
+
+
+    test_model = NormalEstimationModel(
+        hf_name="depth-anything/da3-large",
+        device=device,
+        export_feat_layers=(5, 11, 17, 23),
+        use_camera_tokens=False,
+        ref_view_strategy="saddle_balanced",
+    ).to(device)
+    pred = test_model(x)
+    print(pred.shape)
+
