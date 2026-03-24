@@ -1,167 +1,210 @@
 import torch
 import torch.nn as nn
 from depth_anything_3.api import DepthAnything3
-
-
-
-import math
-import torch
-import torch.nn as nn
+from geometry_utils import *
+from DPT import *
 import torch.nn.functional as F
+from blocks import *
 
 
-class ConvGNAct(nn.Module):
-    def __init__(self, in_ch, out_ch, k=3, s=1, p=1, groups=8):
+class FPNDecoder(nn.Module):
+    def __init__(self, in_dims, out_dim=256):
         super().__init__()
-        g = min(groups, out_ch)
-        while out_ch % g != 0 and g > 1:
-            g -= 1
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, kernel_size=k, stride=s, padding=p, bias=False),
-            nn.GroupNorm(g, out_ch),
-            nn.GELU(),
+        self.lats = nn.ModuleList([nn.Conv2d(d, out_dim, 1) for d in in_dims])
+        self.smooth = nn.ModuleList([ConvGNAct(out_dim, out_dim) for _ in in_dims])
+
+    def forward(self, feats_2d):
+        xs = [lat(f) for lat, f in zip(self.lats, feats_2d)]
+        y = xs[-1]
+        outs = [None] * len(xs)
+        outs[-1] = self.smooth[-1](y)
+        for i in range(len(xs) - 2, -1, -1):
+            y = F.interpolate(y, size=xs[i].shape[-2:], mode="bilinear", align_corners=False) + xs[i]
+            outs[i] = self.smooth[i](y)
+        return outs
+
+
+class MaskHead(nn.Module):
+    def __init__(self, feat_dim=256, hidden_dim=128):
+        super().__init__()
+        self.head = nn.Sequential(
+            ConvGNAct(feat_dim, hidden_dim),
+            ConvGNAct(hidden_dim, hidden_dim),
+            nn.Conv2d(hidden_dim, 1, 1),
         )
 
-    def forward(self, x):
-        return self.block(x)
+    def forward(self, feat, out_hw):
+        x = self.head(feat)
+        x = F.interpolate(x, size=out_hw, mode="bilinear", align_corners=False)
+        return x
 
 
-class ResBlock(nn.Module):
-    def __init__(self, ch, groups=8):
-        super().__init__()
-        g = min(groups, ch)
-        while ch % g != 0 and g > 1:
-            g -= 1
-        self.conv1 = nn.Conv2d(ch, ch, 3, 1, 1, bias=False)
-        self.norm1 = nn.GroupNorm(g, ch)
-        self.conv2 = nn.Conv2d(ch, ch, 3, 1, 1, bias=False)
-        self.norm2 = nn.GroupNorm(g, ch)
-        self.act = nn.GELU()
 
-    def forward(self, x):
-        y = self.conv1(x)
-        y = self.norm1(y)
-        y = self.act(y)
-        y = self.conv2(y)
-        y = self.norm2(y)
-        return self.act(x + y)
-
-
-class CameraWeightedFusion(nn.Module):
-    def __init__(self, cam_dim, feat_dim):
-        super().__init__()
-        self.q_proj = nn.Linear(cam_dim, feat_dim)
-        self.k_proj = nn.Linear(cam_dim, feat_dim)
-        self.v_proj = nn.Linear(cam_dim, feat_dim)
-        self.out_proj = nn.Linear(feat_dim, feat_dim)
-        self.scale = feat_dim ** -0.5
-
-    def forward(self, x, cam_tokens, ref_idx=0):
-        b, n, c, h, w = x.shape
-        ref_cam = cam_tokens[:, ref_idx]
-        q = self.q_proj(ref_cam).unsqueeze(1)
-        k = self.k_proj(cam_tokens)
-        v = self.v_proj(cam_tokens)
-        attn = torch.softmax(torch.matmul(q, k.transpose(-1, -2)) * self.scale, dim=-1)
-        weights = attn.squeeze(1)
-        x_fused = (x * weights[:, :, None, None, None]).sum(dim=1)
-        cam_ctx = torch.matmul(attn, v).squeeze(1)
-        cam_ctx = self.out_proj(cam_ctx)
-        return x_fused, cam_ctx, weights
-
-
-class CameraFiLM(nn.Module):
-    def __init__(self, cam_dim, feat_dim):
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(cam_dim, feat_dim * 2),
-            nn.GELU(),
-            nn.Linear(feat_dim * 2, feat_dim * 2),
-        )
-
-    def forward(self, x, cam_ctx):
-        gamma, beta = self.mlp(cam_ctx).chunk(2, dim=-1)
-        gamma = gamma.unsqueeze(-1).unsqueeze(-1)
-        beta = beta.unsqueeze(-1).unsqueeze(-1)
-        return x * (1.0 + gamma) + beta
-
-
-class TokenMapProjector(nn.Module):
-    def __init__(self, in_dim, out_dim):
+class PoseHead(nn.Module):
+    def __init__(self, in_dim, hidden_dim=512, pose_dim=7):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Conv2d(in_dim, out_dim, 1, bias=False),
-            nn.GroupNorm(8 if out_dim % 8 == 0 else 1, out_dim),
+            nn.Linear(in_dim, hidden_dim),
             nn.GELU(),
-            ResBlock(out_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, pose_dim),
         )
 
     def forward(self, x):
-        return self.net(x)
+        y = self.net(x)
+        q = F.normalize(y[..., :4], p=2, dim=-1, eps=1e-6)
+        t = y[..., 4:]
+        return torch.cat([q, t], dim=-1)
 
 
-class ScaleFusion(nn.Module):
-    def __init__(self, num_scales, dim):
+class RelPoseEmbed(nn.Module):
+    def __init__(self, in_dim=7, embed_dim=128):
         super().__init__()
-        self.weight_mlp = nn.Sequential(
-            nn.Linear(dim, dim),
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, embed_dim),
             nn.GELU(),
-            nn.Linear(dim, 1),
+            nn.Linear(embed_dim, embed_dim),
         )
-        self.post = nn.Sequential(
-            ConvGNAct(dim, dim, 3, 1, 1),
-            ResBlock(dim),
-        )
-        self.num_scales = num_scales
-        self.dim = dim
 
-    def forward(self, feats, cam_ctxs):
-        score_list = []
-        for ctx in cam_ctxs:
-            score_list.append(self.weight_mlp(ctx))
-        scores = torch.cat(score_list, dim=1)
-        weights = torch.softmax(scores, dim=1)
-        fused = 0.0
-        for i, feat in enumerate(feats):
-            fused = fused + feat * weights[:, i].view(-1, 1, 1, 1)
-        fused = self.post(fused)
-        return fused, weights
+    def forward(self, rel_pose_7d):
+        return self.net(rel_pose_7d)
 
 
-class UpsampleHead(nn.Module):
-    def __init__(self, in_dim, mid_dim=128, out_ch=3):
+
+
+
+class MultiTaskMirrorNet(nn.Module):
+    def __init__(
+        self,
+        backbone_hf_name="depth-anything/da3-large",
+        export_feat_layers=(5, 11, 17, 23),
+        device="cuda",
+        use_camera_tokens=False,
+        ref_view_strategy="saddle_balanced",
+        patch_size=14,
+        token_dims=(256, 512, 1024, 1024),
+        fpn_dim=256,
+        pose_token_dim=None,
+        rel_pose_embed_dim=128, 
+        ref_index=-1,
+    ):
         super().__init__()
-        self.block24 = nn.Sequential(
-            ConvGNAct(in_dim, in_dim, 3, 1, 1),
-            ResBlock(in_dim),
+        self.encoder = FrozenDA3Encoder(
+            hf_name=backbone_hf_name,
+            device=device,
+            export_feat_layers=export_feat_layers,
+            use_camera_tokens=use_camera_tokens,
+            ref_view_strategy=ref_view_strategy,
         )
-        self.block48 = nn.Sequential(
-            ConvGNAct(in_dim, mid_dim, 3, 1, 1),
-            ResBlock(mid_dim),
-        )
-        self.block96 = nn.Sequential(
-            ConvGNAct(mid_dim, mid_dim, 3, 1, 1),
-            ResBlock(mid_dim),
-        )
-        self.block192 = nn.Sequential(
-            ConvGNAct(mid_dim, mid_dim // 2, 3, 1, 1),
-            ResBlock(mid_dim // 2),
-        )
-        self.out_conv = nn.Conv2d(mid_dim // 2, out_ch, 1)
+        self.patch_size = patch_size
+        self.ref_index = ref_index
+        self.fpn = FPNDecoder(token_dims, out_dim=fpn_dim)
+        pose_in_dim = pose_token_dim if pose_token_dim is not None else token_dims[-1]
+        self.pose_head = PoseHead(pose_in_dim, hidden_dim=512, pose_dim=7)
+        self.rel_pose_embed = RelPoseEmbed(in_dim=7, embed_dim=rel_pose_embed_dim)
+        self.mask_head = MaskHead(feat_dim=fpn_dim, hidden_dim=128)
+        self.normal_head = DPTNormalHead(feat_dim=fpn_dim, pose_dim=rel_pose_embed_dim, hidden_dim=192)
 
-    def forward(self, x, out_size=None):
-        x = self.block24(x)
-        x = F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
-        x = self.block48(x)
-        x = F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
-        x = self.block96(x)
-        x = F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
-        x = self.block192(x)
-        if out_size is not None:
-            x = F.interpolate(x, size=out_size, mode="bilinear", align_corners=False)
-        x = self.out_conv(x)
-        x = F.normalize(x, dim=1)
-        return x
+    def _tokens_to_map(self, x, h, w):
+        if x.dim() == 4:
+            return x
+        b, l, c = x.shape
+        hp, wp = h // self.patch_size, w // self.patch_size
+        return x.transpose(1, 2).reshape(b, c, hp, wp)
+
+    def forward(self, images, extrinsics=None, intrinsics=None):
+        feats, aux_feats = self.encoder(x, extrinsics=extrinsics, intrinsics=intrinsics, return_aux=True)
+        print(f"Encoder output feature shapes: {[f.shape for f in feats]}")
+
+        patch_feats = []
+        cam_tokens = None
+        for f in feats:
+            if isinstance(f, tuple):
+                patch, global_token = f
+                patch_feats.append(patch)           # [B, N, L, C]
+                cam_tokens = global_token           # [B, N, C] (take last)
+            else:
+                patch_feats.append(f)
+        
+
+        feats_maps = []
+        Hp = H // self.patch_size
+        Wp = W // self.patch_size
+
+        for x in patch_feats:
+            # x: [B, N, L, C]
+            x = x.reshape(B, N, Hp, Wp, -1)         # [B, N, Hp, Wp, C]
+            x = x.permute(0, 1, 4, 2, 3).contiguous()  # [B, N, C, Hp, Wp]
+            feats_maps.append(x)
+        
+
+        if cam_tokens is None:
+        # fallback: GAP on patch tokens
+            pose_feat = patch_feats[-1].mean(dim=2)     # [B, N, C]
+        else:
+            pose_feat = cam_tokens                      # [B, N, C]
+
+        poses = self.pose_head(pose_feat) 
+
+        ref_pose = poses[:, self.ref_index]             # [B, pose_dim]
+
+        ref_pose_expand = ref_pose.unsqueeze(1).expand_as(poses)
+        rel_poses = relative_pose(ref_pose_expand, poses)  
+
+        mask = torch.ones(N, device=poses.device)
+        mask[self.ref_index] = 0
+        mask = mask.view(1, N, 1)
+        rel_pose_used = (rel_poses * mask).sum(dim=1) / (N - 1)
+
+        rel_pose_embed = self.rel_pose_embed(rel_pose_used)
+
+        feats_ref = [f[:, self.ref_index] for f in feats_maps]
+        fpn_feats = self.fpn(feats_ref)
+        mask_logits = self.mask_head(fpn_feats[0], out_hw=(H, W))
+        normals = self.normal_head(
+        fpn_feats,
+        mask_logits,
+        rel_pose_embed,
+        out_hw=(H, W),
+        )
+
+        return {
+            "mask_logits": mask_logits,
+            "normal": normals,
+            "poses": poses,
+            "ref_pose": ref_pose,
+            "rel_poses": rel_poses,
+            "rel_pose_embed": rel_pose_embed,
+        }
+        
+
+        poses = self.pose_head(pose_feat)
+        ref_pose = poses[:, self.ref_index]
+        rel_poses = relative_pose(ref_pose.unsqueeze(1).expand_as(poses), poses)
+        rel_pose_ref = rel_poses[:, self.ref_index]
+        rel_pose_embed = self.rel_pose_embed(rel_pose_ref)
+
+        feats_ref = [f.reshape(b, n, f.shape[1], f.shape[2], f.shape[3])[:, self.ref_index] for f in feats_by_scale]
+        fpn_feats = self.fpn(feats_ref)
+        dec_feat = fpn_feats[0]
+
+        mask_logits = self.mask_head(dec_feat, out_hw=(h, w))
+        normals = self.normal_head(dec_feat, mask_logits, rel_pose_embed, out_hw=(h, w))
+
+        return {
+            "mask_logits": mask_logits,
+            "normal": normals,
+            "poses": poses,
+            "ref_pose": ref_pose,
+            "rel_poses": rel_poses,
+            "rel_pose_embed": rel_pose_embed,
+        }
+
+
+
+
+
 
 
 class DA3SameResDecoder(nn.Module):
@@ -306,6 +349,8 @@ class FrozenDA3Encoder(nn.Module):
         return feats
 
 
+
+
 def tokens_to_spatial_map(feat, H, W, patch_size=14):
     if feat.dim() == 5:
         B, N, L, C = feat.shape
@@ -367,7 +412,9 @@ if __name__ == "__main__":
     ).to(device)
 
     feats, aux_feats = encoder(x)
-    print(x.shape)
+    feat = [item for t in feats for item in t]
+    print(f"Extracted features shapes: {[f.shape for f in feat]}")
+    print(f"Auxiliary features shapes: {[f.shape for f in aux_feats]}")
 
     pred = decoder(feats, out_size=x.shape[-2:], ref_idx=0, return_aux=True)
     print(pred["pred"].shape)   

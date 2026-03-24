@@ -72,7 +72,7 @@ def _ensure_model_out_channels(model, out_channels):
     return model
 
 def _forward_model(model, rgb_frames, mask, pose, flow):
-    return model(rgb_frames=rgb_frames, masks=mask, pose=pose, flow=flow)
+    return model(rgb_frames)
 
 def train_main():
     parser = argparse.ArgumentParser()
@@ -149,25 +149,19 @@ def train_main():
         drop_last=False,
     )
 
-    model = UNetMultiFrameNormals(
-        num_frames=max(1, args.num_frames),
-        in_rgb_ch=3,
-        use_mask=use_mask,
-        use_pose=use_pose,
-        pose_embed_ch=64,
-        use_flow=use_flow,
-        flow_embed_ch=64,
-        base_ch=64,
-        bilinear=True,
-        norm=True,
-        fuse_mask_mode="ref",
-    )
+    model =  NormalEstimationModel(
+        hf_name="depth-anything/da3-large",
+        device=device,
+        export_feat_layers=(5, 11, 17, 23),
+        use_camera_tokens=True,
+        ref_view_strategy="saddle_balanced",
+    ).to(device)
 
-    with open(os.path.join(save_dir, "model.txt"), "w") as f:
-        f.write(str(model))
+    # with open(os.path.join(save_dir, "model.txt"), "w") as f:
+    #     f.write(str(model))
 
 
-    model = _ensure_model_out_channels(model, out_channels=3 * max(1, args.num_frames))
+    # model = _ensure_model_out_channels(model, out_channels=3 * max(1, args.num_frames))
 
     if torch.cuda.is_available():
         n_gpus = torch.cuda.device_count()
@@ -212,39 +206,26 @@ def train_main():
                 if rgb.dim() != 4 or rgb.shape[1] < need_c:
                     raise ValueError(f"rgb_frames must be (B,C,H,W) with C>={need_c}, got {tuple(rgb.shape)}")
                 rgb_in = rgb[:, :need_c, :, :]
+                # reshape to B, num_frames, 3, H, W
+                rgb_in = rgb_in.view(rgb_in.shape[0], args.num_frames, 3, rgb_in.shape[2], rgb_in.shape[3])
                 pose_in = batch.get("pose", None)
                 flow_in = batch.get("flow", None) if use_flow else None
 
             with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
                 pred = _forward_model(model, rgb_in, mask=mask, pose=pose_in, flow=flow_in)
-                pred_f = _reshape_pred_to_frames(pred, num_frames=max(1, args.num_frames))
-                pred_ref = _select_ref_frame(pred_f, ref_idx=max(0, args.num_frames - 1))
+                pred_ref = _select_ref_frame(pred, ref_idx=0)
 
-                # if gt.dim() == 4 and gt.shape[1] == 3:
-                #     gt_bhwc = gt.permute(0, 2, 3, 1).contiguous()
-                # elif gt.dim() == 4 and gt.shape[-1] == 3:
-                #     gt_bhwc = gt.contiguous()
-                # else:
-                #     raise ValueError(f"gt_normals must be (B,3,H,W) or (B,H,W,3), got {tuple(gt.shape)}")
 
-                # if mask is not None:
-                #     if mask.dim() == 3:
-                #         vm = mask
-                #     elif mask.dim() == 4 and mask.shape[1] == 1:
-                #         vm = mask[:, 0]
-                #     else:
-                #         raise ValueError(f"mask must be (B,H,W) or (B,1,H,W), got {tuple(mask.shape)}")
-                # else:
-                #     vm = None
-                # print(pred_ref.shape)
-                vm = mask[:, :, :, :].permute(0,2,3,1) if mask is not None else None
+                vm = mask[:, :1, :, :]if mask is not None else None
                 # print(vm.shape if vm is not None else None)
-
-                gt_bhwc = gt.permute(0, 2, 3, 1).contiguous() if gt.dim() == 4 else gt.contiguous()
+                gt = gt[:, :3, :, :]
+                print(gt.shape)
+                print(pred.shape)
+                print(vm.shape if vm is not None else None)
 
                 loss, parts = combined_mirror_geometry_loss(
                     pred_normals=pred,
-                    gt_normals=gt_bhwc,
+                    gt_normals=gt,
                     valid_mask=vm,
                     w_normal=float(args.w_normal),
                     w_weingarten=float(args.w_weingarten),

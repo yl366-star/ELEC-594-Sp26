@@ -12,7 +12,7 @@ sys.path.append(os.path.join(BASE_DIR, 'external/RAFT/core'))
 sys.path.append(os.path.join(BASE_DIR, '..'))
 
 from Model.Dataset import Mirror3DDataset
-from Model.model import UNetMultiFrameNormals
+from Model.model import *
 
 
 def _set_seed(seed):
@@ -35,17 +35,6 @@ def _move_to_device(batch, device):
 def _normalize_normals_chw(x, eps=1e-6):
     return F.normalize(x, p=2, dim=1, eps=eps)
 
-def _reshape_pred_to_frames(pred_bhwc, num_frames):
-    b, h, w, c = pred_bhwc.shape
-    if c != 3 * num_frames:
-        raise ValueError(f"pred channels={c} does not match 3*num_frames={3*num_frames}")
-    pred = pred_bhwc.view(b, h, w, num_frames, 3)
-    return pred
-
-def _select_ref_frame(pred_bhwc_or_bhwf3, ref_idx):
-    if pred_bhwc_or_bhwf3.dim() == 4:
-        return pred_bhwc_or_bhwf3
-    return pred_bhwc_or_bhwf3[:, :, :, ref_idx, :]
 
 def _ensure_model_out_channels(model, out_channels):
     if not hasattr(model, "outc"):
@@ -61,7 +50,7 @@ def _ensure_model_out_channels(model, out_channels):
     return model
 
 def _forward_model(model, rgb_frames, mask, pose, flow):
-    return model(rgb_frames=rgb_frames, masks=mask, pose=pose, flow=flow)
+    return model(rgb_frames)
 
 
 def flow_to_rgb(flow_hw2, clip_flow=None):
@@ -110,20 +99,25 @@ def flow_to_rgb(flow_hw2, clip_flow=None):
     return np.clip(rgb, 0.0, 1.0)
 
 
-def normals_to_rgb(n_hw3):
-    n = n_hw3.astype(np.float32)
+def normals_to_rgb(n_chw):
+    n = n_chw.astype(np.float32)
     n = np.clip(n, -1.0, 1.0)
-    return np.clip((n + 1.0) * 0.5, 0.0, 1.0)
+    rgb = (n + 1.0) * 0.5
+    rgb = np.transpose(rgb, (1, 2, 0))
+    return np.clip(rgb, 0.0, 1.0)
 
 
-def angular_error_deg(pred_hw3, gt_hw3, mask_hw=None, eps=1e-6):
-    p = pred_hw3.astype(np.float32)
-    g = gt_hw3.astype(np.float32)
-    p = p / (np.linalg.norm(p, axis=-1, keepdims=True) + eps)
-    g = g / (np.linalg.norm(g, axis=-1, keepdims=True) + eps)
-    dot = np.sum(p * g, axis=-1)
+def angular_error_deg(pred_chw, gt_chw, mask_hw=None, eps=1e-6):
+    p = pred_chw.astype(np.float32)
+    g = gt_chw.astype(np.float32)
+
+    p = p / (np.linalg.norm(p, axis=0, keepdims=True) + eps)
+    g = g / (np.linalg.norm(g, axis=0, keepdims=True) + eps)
+
+    dot = np.sum(p * g, axis=0)
     dot = np.clip(dot, -1.0, 1.0)
     ang = np.degrees(np.arccos(dot))
+
     if mask_hw is not None:
         ang = np.where(mask_hw > 0.5, ang, np.nan)
     return ang
@@ -139,23 +133,15 @@ def load_ckpt_model(ckpt_path, device):
 
     print(num_frames, use_flow, use_mask, use_pose)
 
-    model = UNetMultiFrameNormals(
-        num_frames=num_frames,
-        in_rgb_ch=3,
-        use_mask=use_mask,
-        use_pose=use_pose,
-        pose_dim=6,
-        pose_embed_ch=64,
-        use_flow=use_flow,
-        flow_in_ch=2,
-        flow_embed_ch=64,
-        base_ch=64,
-        bilinear=True,
-        norm=True,
-        fuse_mask_mode="ref",
-    )
+    model =  NormalEstimationModel(
+        hf_name="depth-anything/da3-large",
+        device=device,
+        export_feat_layers=(5, 11, 17, 23),
+        use_camera_tokens=False,
+        ref_view_strategy="saddle_balanced",
+    ).to(device)
 
-    model = _ensure_model_out_channels(model, out_channels=3 * num_frames)
+    # model = _ensure_model_out_channels(model, out_channels=3 * num_frames)
     state = ckpt["model"] if "model" in ckpt else ckpt
     model.load_state_dict(state, strict=True)
     model.to(device).eval()
@@ -189,6 +175,7 @@ def main():
         DIR=args.data_root,
         target_size=(args.target_h, args.target_w),
         is_train=(args.split == "train"),
+        num_frames=num_frames
     )
     loader = DataLoader(
         ds,
@@ -212,6 +199,7 @@ def main():
         flow_in = None
     else:
         rgb_in = rgb[:, : (3 * num_frames)]
+        rgb_in = rgb_in.view(rgb_in.shape[0], num_frames, 3, rgb_in.shape[2], rgb_in.shape[3])
         pose_in = pose.to(device, non_blocking=True) if pose is not None else None
         flow_in = flow.to(device, non_blocking=True) if (use_flow and flow is not None) else None
 
@@ -226,52 +214,32 @@ def main():
     mask_in = mask_in.to(device, non_blocking=True)
 
     with torch.no_grad():
-        pred_bhwc = model(rgb_frames=rgb_in, masks=mask_in, pose=pose_in, flow=flow_in)
+        pred = _forward_model(model, rgb_in, mask_in, pose_in, flow_in)
 
-    b, h, w, c = pred_bhwc.shape
-    if c == 3:
-        pred_ref = pred_bhwc
-    else:
-        if c != 3 * num_frames:
-            raise ValueError(f"Unexpected pred channels: {c}, expected 3 or {3*num_frames}")
-        pred_ref = pred_bhwc.view(b, h, w, num_frames, 3)[:, :, :, num_frames - 1, :]
+    pred = pred[:, :3, :, :]
+    pred = F.normalize(pred, p=2, dim=1)
 
-    if gt.dim() == 4 and gt.shape[1] == 3:
-        gt_bhwc = gt.permute(0, 2, 3, 1).contiguous()
-    elif gt.dim() == 4 and gt.shape[-1] == 3:
-        gt_bhwc = gt.contiguous()
-    else:
-        raise ValueError(f"gt_normals must be (B,3,H,W) or (B,H,W,3), got {tuple(gt.shape)}")
-
-    pred_np = pred_ref.detach().float().cpu().numpy()
-    gt_np = gt_bhwc.detach().float().cpu().numpy()
+    b, c, h, w = pred.shape
+    
+    pred_np = pred.detach().float().cpu().numpy()          # (B,3,H,W)
+    gt_np = gt[:, :3, :, :].detach().float().cpu().numpy() # (B,3,H,W)
 
     mask_np = None
     if mask is not None:
-        m = mask.detach().float().cpu().numpy()
-        if m.ndim == 4 and m.shape[1] == 1:
-            m = m[:, 0]
-        mask_np = m
-
-    flow_np = None
-    if flow is not None:
-        f = flow.detach().float().cpu().numpy()
-        flow_np = np.transpose(f, (0, 2, 3, 1))
+        mask_np = mask[:, 0, :, :].detach().float().cpu().numpy()   # (B,H,W)
 
     rgb_np = rgb.detach().float().cpu().numpy()
     rgb_ref_np = []
     for i in range(b):
-        if rgb_np.shape[1] >= 3 * num_frames:
-            ref = rgb_np[i, 3 * (num_frames - 1) : 3 * num_frames]
-        else:
-            ref = rgb_np[i, :3]
-        rgb_ref_np.append(np.transpose(ref, (1, 2, 0)))
+        ref = rgb_np[i, :3, :, :]
+        ref = np.transpose(ref, (1, 2, 0))
+        rgb_ref_np.append(ref)
     rgb_ref_np = np.stack(rgb_ref_np, axis=0)
     rgb_ref_np = np.clip(rgb_ref_np, 0.0, 1.0)
 
     nrows = b
-    ncols = 5
-    fig = plt.figure(figsize=(5 * ncols, 4 * nrows))
+    ncols = 4
+    fig = plt.figure(figsize=(4 * ncols, 4 * nrows))
 
     mae_list = []
     for i in range(b):
@@ -283,29 +251,13 @@ def main():
         mae_list.append(mae)
 
         rgb_i = rgb_ref_np[i]
-        flow_i_rgb = None
-        if flow_np is not None:
-            fi = flow_np[i]
-            if m_i is not None:
-                fi = np.where(m_i[..., None] > 0.5, fi, np.nan)
-            flow_i_rgb = flow_to_rgb(fi, clip_flow=args.clip_flow)
-
+        
         gt_rgb = normals_to_rgb(gt_i)
         pred_rgb = normals_to_rgb(pred_i)
 
         ax = fig.add_subplot(nrows, ncols, i * ncols + 1)
         ax.imshow(rgb_i)
         ax.set_title(f"RGB ref [{i}]")
-        ax.axis("off")
-
-        ax = fig.add_subplot(nrows, ncols, i * ncols + 2)
-        if flow_i_rgb is None:
-            ax.text(0.5, 0.5, "No flow", ha="center", va="center")
-            ax.set_xlim(0, 1)
-            ax.set_ylim(0, 1)
-        else:
-            ax.imshow(flow_i_rgb)
-        ax.set_title("Flow")
         ax.axis("off")
 
         ax = fig.add_subplot(nrows, ncols, i * ncols + 3)
@@ -318,7 +270,7 @@ def main():
         ax.set_title("Normal Pred")
         ax.axis("off")
 
-        ax = fig.add_subplot(nrows, ncols, i * ncols + 5)
+        ax = fig.add_subplot(nrows, ncols, i * ncols + 2)
         im = ax.imshow(err, vmin=0.0, vmax=args.error_vmax)
         ax.set_title(f"Error (deg)\nMAE={mae:.3f}")
         ax.axis("off")
