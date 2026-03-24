@@ -17,12 +17,18 @@ import cv2
 class Mirror3DDataset(Dataset):
     def __init__(self, DIR, target_size=(336, 336), is_train=True, num_frames=5):
         super().__init__()
-        self.scene_dirs = sorted(
-            [os.path.join(DIR, d) for d in os.listdir(DIR) if os.path.isdir(os.path.join(DIR, d))]
-        )
+        self.scene_dirs = DIR
         self.target_size = target_size
         self.is_train = is_train
         self.num_frames = num_frames
+        if self.is_train:
+            with open(os.path.join(DIR, 'train.json'), 'r') as f:
+                train_dirs = json.load(f)
+                self.scene_dirs = [os.path.join(DIR, d) for d in train_dirs]
+        else:
+            with open(os.path.join(DIR, 'test.json'), 'r') as f:
+                test_dirs = json.load(f)
+                self.scene_dirs = [os.path.join(DIR, d) for d in test_dirs]
 
     def __len__(self):
         return len(self.scene_dirs)
