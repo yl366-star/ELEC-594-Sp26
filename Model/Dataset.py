@@ -15,23 +15,38 @@ import cv2
 
 
 class Mirror3DDataset(Dataset):
-    def __init__(self, DIR, target_size=(336, 336), is_train=True, num_frames=5):
+    def __init__(self, DIR, target_size=(336, 336), is_train=True, min_frames=2, max_frames=10):
         super().__init__()
         self.scene_dirs = DIR
         self.target_size = target_size
         self.is_train = is_train
-        self.num_frames = num_frames
+        self.datas = []
         if self.is_train:
             with open(os.path.join(DIR, 'train.json'), 'r') as f:
                 train_dirs = json.load(f)
                 self.scene_dirs = [os.path.join(DIR, d) for d in train_dirs]
+            for scene_dir in self.scene_dirs:
+                # generate random frame indices
+                num_frame = np.random.randint(min_frames, max_frames+1)
+                frame_indices = sorted(random.sample(range(0, 40), num_frame)) 
+                self.datas.append((scene_dir, frame_indices))
+            # shuffle the data
+            random.shuffle(self.datas)
+            
         else:
             with open(os.path.join(DIR, 'test.json'), 'r') as f:
                 test_dirs = json.load(f)
                 self.scene_dirs = [os.path.join(DIR, d) for d in test_dirs]
+            
+            for scene_dir in self.scene_dirs:
+                # use all frames for testing
+                frame_indices = list(range(15, 25))
+                self.datas.append((scene_dir, frame_indices))
+        
+        
 
     def __len__(self):
-        return len(self.scene_dirs)
+        return len(self.datas)
 
     def _so3_log(self, R, eps=1e-8):
         tr = np.trace(R)
@@ -109,17 +124,22 @@ class Mirror3DDataset(Dataset):
         return np.array(cam_states["cam2world"], dtype=np.float32)
 
     def __getitem__(self, idx):
-        scene_dir = self.scene_dirs[idx]
+        scene_dir = self.datas[idx][0]
+        # files = sorted(
+        #     glob.glob(os.path.join(scene_dir, "*.npz")),
+        #     key=lambda x: int(os.path.basename(x).split(".")[0])
+        # )
+
+        # if len(files) < 2:
+        #     raise IndexError("Need at least 2 frames per scene")
+
+
+        # start_idx = random.randint(0, len(files)-self.num_frames - 1)
+
         files = sorted(
             glob.glob(os.path.join(scene_dir, "*.npz")),
             key=lambda x: int(os.path.basename(x).split(".")[0])
         )
-
-        if len(files) < 2:
-            raise IndexError("Need at least 2 frames per scene")
-
-
-        start_idx = random.randint(0, len(files)-self.num_frames - 1)
 
         
         def load_rgb(data):
@@ -129,8 +149,11 @@ class Mirror3DDataset(Dataset):
             return torch.from_numpy(img).permute(2,0,1).float()/255.0
 
         data = []
-        for i in range(start_idx, start_idx+self.num_frames):
-            data.append(np.load(files[i]))
+        print(f"Loading scene {scene_dir} with frames {self.datas[idx][1]}")
+        for idx in self.datas[idx][1]:
+            file = files[idx]
+            with np.load(file, allow_pickle=True) as d:
+                data.append(d)
 
         I = [load_rgb(d) for d in data]
 
@@ -173,7 +196,7 @@ class Mirror3DDataset(Dataset):
 
 if __name__ == "__main__":
     ROOT_DIR = '/rhf/yl366/Mirror3D'
-    dataset = Mirror3DDataset(ROOT_DIR, is_train=True, num_frames = 5)
+    dataset = Mirror3DDataset(ROOT_DIR, is_train=True)
     for i in range(len(dataset)):
         data = dataset[i]
         print(f"Item {i}:")
