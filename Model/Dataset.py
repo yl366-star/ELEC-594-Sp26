@@ -152,8 +152,7 @@ class Mirror3DDataset(Dataset):
         print(f"Loading scene {scene_dir} with frames {self.datas[idx][1]}")
         for idx in self.datas[idx][1]:
             file = files[idx]
-            with np.load(file, allow_pickle=True) as d:
-                data.append(d)
+            data.append(np.load(file))
 
         I = [load_rgb(d) for d in data]
 
@@ -175,21 +174,19 @@ class Mirror3DDataset(Dataset):
         normal = normal.reshape(normal.shape[0] * normal.shape[1], normal.shape[2], normal.shape[3])
 
         # Flow (prev -> curr)
-        flow = [torch.from_numpy(d["flow_fwd"].astype(np.float32)).unsqueeze(0) for d in data[:-1]]
-        flow = torch.cat(flow, dim=0)  # (num_frames,H,W,2)
-        flow = self._resize(flow, mode="bilinear", is_flow=True)
-        flow = flow.reshape(flow.shape[0] * flow.shape[1], flow.shape[2], flow.shape[3])
+        # flow = [torch.from_numpy(d["flow_fwd"].astype(np.float32)).unsqueeze(0) for d in data[:-1]]
+        # flow = torch.cat(flow, dim=0)  # (num_frames,H,W,2)
+        # flow = self._resize(flow, mode="bilinear", is_flow=True)
+        # flow = flow.reshape(flow.shape[0] * flow.shape[1], flow.shape[2], flow.shape[3])
 
         T = [self._parse_cam2world(d["cam_states"]) for d in data]
-        # print(len(T))
-        pose = [self._relative_se3(T[i], T[i+1]) for i in range(len(T)-1)]
-        pose = torch.stack(pose, dim=0)
+        T = [torch.from_numpy(t.astype(np.float32)) for t in T]
+        pose = torch.stack(T, dim=0)
 
         return {
             "rgb_frames": rgb_frames,   # (3*N,H,W)
             "mask": mask,               # (N,H,W)
             "pose": pose,               # (N-1, 6)
-            "flow": flow,               # (2 * N,H,W)
             "gt_normals": normal,       # (N,H,W)
             "item_id": os.path.basename(scene_dir)
         }
@@ -203,7 +200,7 @@ if __name__ == "__main__":
         print("  RGB Frames:", data['rgb_frames'].shape)
         print("  Mask:", data['mask'].shape)
         print("  Pose:", data['pose'].shape)
-        print("  Flow:", data['flow'].shape)
+        # print("  Flow:", data['flow'].shape)
         print("  GT Normals:", data['gt_normals'].shape)
 
         exit(0)
