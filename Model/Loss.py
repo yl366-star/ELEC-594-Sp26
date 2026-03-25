@@ -1,5 +1,6 @@
 import torch
 import torch.nn.functional as F
+from Model.geometry_utils import matrix_to_quaternion_wxyz
 
 
 def _normalize_normals(n, eps=1e-6):
@@ -30,13 +31,42 @@ def mask_bce_dice_loss(mask_logits, mask_gt):
     return bce + dice
 
 
+def rotation_geodesic_loss(R_pred, R_gt, eps=1e-6):
+    R_rel = torch.matmul(R_pred.transpose(-1, -2), R_gt)
+    trace = R_rel[..., 0, 0] + R_rel[..., 1, 1] + R_rel[..., 2, 2]
+    cos = ((trace - 1.0) / 2.0).clamp(-1 + eps, 1 - eps)
+    theta = torch.acos(cos)
+    return theta
+
+
+def pose_loss_matrix(pred_pose, gt_pose, rot_w=1.0, trans_w=1.0):
+    pred_q = pred_pose[..., :4]
+    pred_t = pred_pose[..., 4:]
+
+    R_pred = quaternion_to_matrix_wxyz(pred_q)
+    R_gt = gt_pose[..., :3, :3]
+    t_gt = gt_pose[..., :3, 3]
+
+    rot = rotation_geodesic_loss(R_pred, R_gt)
+    trans = F.l1_loss(pred_t, t_gt, reduction="none").sum(dim=-1)
+
+    return rot_w * rot.mean() + trans_w * trans.mean()
+
+
 
 def pose_loss_qt(pred_pose, gt_pose, rot_w=1.0, trans_w=1.0):
-    pred_q, pred_t = pred_pose[..., :4], pred_pose[..., 4:]
-    gt_q, gt_t = gt_pose[..., :4], gt_pose[..., 4:]
-    qdot = (pred_q * gt_q).sum(dim=-1).abs().clamp(-1.0, 1.0)
+    pred_q = F.normalize(pred_pose[..., :4], dim=-1)
+    pred_t = pred_pose[..., 4:]
+
+    gt_R = gt_pose[..., :3, :3]
+    gt_t = gt_pose[..., :3, 3]
+    gt_q = matrix_to_quaternion_wxyz(gt_R)
+
+    qdot = (pred_q * gt_q).sum(dim=-1).abs().clamp(0.0, 1.0)
     rot = 1.0 - qdot
+
     trans = F.l1_loss(pred_t, gt_t, reduction="none").sum(dim=-1)
+
     return rot_w * rot.mean() + trans_w * trans.mean()
 
 def normal_cosine_loss(pred_normals, gt_normals, valid_mask=None):
@@ -138,17 +168,17 @@ def combined_mirror_geometry_loss(
     integrability_eps=1e-3,
     mask_erode_k=1,
 ):
-    ln = normal_cosine_loss(pred_normals, gt_normals, valid_mask=valid_mask)
+    ln = normal_cosine_loss(pred_normals, gt_normals, valid_mask=gt_mask)
     lw = weingarten_loss(
         pred_normals,
         gt_normals,
-        valid_mask=pred_mask,
+        valid_mask=gt_mask,
         eps=weingarten_eps,
         erode_k=mask_erode_k,
     )
     li = integrability_loss(
         pred_normals,
-        valid_mask=pred_mask,
+        valid_mask=gt_mask,
         eps=integrability_eps,
         erode_k=mask_erode_k,
     )

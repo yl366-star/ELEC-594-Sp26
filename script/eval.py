@@ -157,7 +157,7 @@ def main():
     p.add_argument("--target_w", type=int, default=336)
     p.add_argument("--batch_size", type=int, default=4)
     p.add_argument("--num_workers", type=int, default=4)
-    p.add_argument("--save_dir", type=str, default="./eval_vis_onebatch")
+    p.add_argument("--save_dir", type=str, default="./eval")
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--error_vmax", type=float, default=30.0)
     p.add_argument("--clip_flow", type=float, default=None)

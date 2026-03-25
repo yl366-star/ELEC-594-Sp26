@@ -58,28 +58,9 @@ def _select_ref_frame(pred_bhwc_or_bhwf3, ref_idx):
         return pred_bhwc_or_bhwf3
     return pred_bhwc_or_bhwf3[:, :, :, ref_idx, :]
 
-def _ensure_model_out_channels(model, out_channels):
-    if not hasattr(model, "outc"):
-        raise ValueError("model must have attribute `outc` (nn.Conv2d)")
-    conv = model.outc
-    if conv.out_channels == out_channels:
-        return model
-    new_conv = torch.nn.Conv2d(conv.in_channels, out_channels, kernel_size=1, bias=True).to(conv.weight.device)
-    torch.nn.init.kaiming_normal_(new_conv.weight, nonlinearity="linear")
-    if new_conv.bias is not None:
-        torch.nn.init.zeros_(new_conv.bias)
-    model.outc = new_conv
-    return model
-
-def _forward_model(model, rgb_frames, mask, pose, flow):
-    return model(rgb_frames)
-
 def train_main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_root", type=str, required=True)
-    parser.add_argument("--num_frames", type=int, default=5)
-    parser.add_argument("--use_flow", action="store_true")
-    parser.add_argument("--use_mask", action="store_true")
     parser.add_argument("--w_weingarten", type=float, default=0.0)
     parser.add_argument("--w_integrability", type=float, default=0.0)
     parser.add_argument("--w_normal", type=float, default=1.0)
@@ -97,6 +78,10 @@ def train_main():
     parser.add_argument("--log_every", type=int, default=500)
     parser.add_argument("--save_dir", type=str, default="/rhf/yl366/ckpts/MirrorNormal")
     parser.add_argument("--save_every_epochs", type=int, default=5)
+    parser.add_argument("--w_pose", type=float, default=1.0)
+    parser.add_argument("--w_mask", type=int, default=1.0)
+    parser.add_argument("--max_frames", type=int, default=6)
+    parser.add_argument("--min_frames", type=int, default=2)
     args = parser.parse_args()
 
     _set_seed(args.seed)
@@ -120,13 +105,13 @@ def train_main():
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
-    use_flow = bool(args.use_flow) and (args.num_frames > 1)
-    use_pose = (args.num_frames > 1)
-    use_mask = bool(args.use_mask)
+    # use_flow = bool(args.use_flow) and (args.num_frames > 1)
+    # use_pose = (args.num_frames > 1)
+    # use_mask = bool(args.use_mask)
 
     target_size = (args.target_h, args.target_w)
 
-    full_ds = Mirror3DDataset(DIR=args.data_root, target_size=target_size, is_train=True, num_frames=args.num_frames)
+    full_ds = Mirror3DDataset(DIR=args.data_root, target_size=target_size, is_train=True, max_frames=args.max_frames, min_frames=args.min_frames)
     n_total = len(full_ds)
     n_val = max(1, int(round(n_total * args.val_ratio)))
     n_train = max(1, n_total - n_val)
@@ -149,26 +134,19 @@ def train_main():
         drop_last=False,
     )
 
-    model =  NormalEstimationModel(
-        hf_name="depth-anything/da3-large",
+    model =  MultiTaskMirrorNet(
+        backbone_hf_name="depth-anything/da3-large",
         device=device,
         export_feat_layers=(5, 11, 17, 23),
-        use_camera_tokens=True,
+        use_camera_tokens=False,
         ref_view_strategy="saddle_balanced",
     ).to(device)
-
-    # with open(os.path.join(save_dir, "model.txt"), "w") as f:
-    #     f.write(str(model))
-
-
-    # model = _ensure_model_out_channels(model, out_channels=3 * max(1, args.num_frames))
 
     if torch.cuda.is_available():
         n_gpus = torch.cuda.device_count()
         print(f"Using {n_gpus} GPUs")
         if n_gpus > 1:
             model = torch.nn.DataParallel(model)
-    model = model.to(device)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.05)
@@ -191,45 +169,43 @@ def train_main():
 
             rgb = batch["rgb_frames"]
             gt = batch["gt_normals"]
-            mask = batch["mask"] if use_mask else None
-
-            # print(gt.shape)
-
-            if args.num_frames == 1:
-                if rgb.dim() != 4 or rgb.shape[1] < 3:
-                    raise ValueError(f"rgb_frames must be (B,C,H,W) with C>=3, got {tuple(rgb.shape)}")
-                rgb_in = rgb[:, :3, :, :]
-                pose_in = None
-                flow_in = None
-            else:
-                need_c = 3 * args.num_frames
-                if rgb.dim() != 4 or rgb.shape[1] < need_c:
-                    raise ValueError(f"rgb_frames must be (B,C,H,W) with C>={need_c}, got {tuple(rgb.shape)}")
-                rgb_in = rgb[:, :need_c, :, :]
-                # reshape to B, num_frames, 3, H, W
-                rgb_in = rgb_in.view(rgb_in.shape[0], args.num_frames, 3, rgb_in.shape[2], rgb_in.shape[3])
-                pose_in = batch.get("pose", None)
-                flow_in = batch.get("flow", None) if use_flow else None
+            mask = batch["mask"] 
+            pose_in = batch.get("pose", None)
+            # flow_in = batch.get("flow", None) if use_flow else None
 
             with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
-                pred = _forward_model(model, rgb_in, mask=mask, pose=pose_in, flow=flow_in)
-                pred_ref = _select_ref_frame(pred, ref_idx=0)
+                prediction = model(rgb)
+
+                pred = prediction["normal"]
+                poses = prediction["poses"] 
+                mask_logits = prediction["mask_logits"] 
+
+                # print(pred.shape)
+                # print(poses.shape)
+                # print(mask_logits.shape)
+
+                # print(pose_in.shape)
 
 
-                vm = mask[:, :1, :, :]if mask is not None else None
+
+                vm = mask[:, :1, :, :]
                 # print(vm.shape if vm is not None else None)
                 gt = gt[:, :3, :, :]
-                print(gt.shape)
-                print(pred.shape)
-                print(vm.shape if vm is not None else None)
+                # print(gt.shape)
+                # print(pred.shape)
 
                 loss, parts = combined_mirror_geometry_loss(
                     pred_normals=pred,
                     gt_normals=gt,
-                    valid_mask=vm,
+                    pred_pose=poses,
+                    gt_pose=pose_in,
+                    pred_mask=mask_logits,
+                    gt_mask=vm,
                     w_normal=float(args.w_normal),
                     w_weingarten=float(args.w_weingarten),
                     w_integrability=float(args.w_integrability),
+                    w_mask=float(args.w_mask),
+                    w_pose=float(args.w_pose),
                     weingarten_eps=1e-3,
                     integrability_eps=1e-3,
                     mask_erode_k=1,

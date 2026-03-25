@@ -26,10 +26,11 @@ class Mirror3DDataset(Dataset):
                 train_dirs = json.load(f)
                 self.scene_dirs = [os.path.join(DIR, d) for d in train_dirs]
             for scene_dir in self.scene_dirs:
+                for i in range(3):
                 # generate random frame indices
-                num_frame = np.random.randint(min_frames, max_frames+1)
-                frame_indices = sorted(random.sample(range(0, 40), num_frame)) 
-                self.datas.append((scene_dir, frame_indices))
+                    num_frame = np.random.randint(min_frames, max_frames+1)
+                    frame_indices = sorted(random.sample(range(0, 40), num_frame)) 
+                    self.datas.append((scene_dir, frame_indices))
             # shuffle the data
             random.shuffle(self.datas)
             
@@ -149,12 +150,12 @@ class Mirror3DDataset(Dataset):
             return torch.from_numpy(img).permute(2,0,1).float()/255.0
 
         data = []
-        print(f"Loading scene {scene_dir} with frames {self.datas[idx][1]}")
+        # print(f"Loading scene {scene_dir} with frames {self.datas[idx][1]}")
         for idx in self.datas[idx][1]:
             file = files[idx]
             data.append(np.load(file))
 
-        I = [load_rgb(d) for d in data]
+        I = [load_rgb(d).unsqueeze(0) for d in data]
 
         rgb_frames = torch.cat(I, dim=0)
 

@@ -1,10 +1,10 @@
 import torch
 import torch.nn as nn
 from depth_anything_3.api import DepthAnything3
-from geometry_utils import *
-from DPT import *
+from Model.geometry_utils import *
+from Model.DPT import *
 import torch.nn.functional as F
-from blocks import *
+from Model.blocks import *
 
 
 class FPNDecoder(nn.Module):
@@ -83,7 +83,7 @@ class MultiTaskMirrorNet(nn.Module):
         use_camera_tokens=False,
         ref_view_strategy="saddle_balanced",
         patch_size=14,
-        token_dims=(256, 512, 1024, 1024),
+        token_dims=(256, 512, 1024, 2048),
         fpn_dim=256,
         pose_token_dim=None,
         rel_pose_embed_dim=128, 
@@ -99,12 +99,11 @@ class MultiTaskMirrorNet(nn.Module):
         )
         self.patch_size = patch_size
         self.ref_index = ref_index
-        self.fpn = FPNDecoder(token_dims, out_dim=fpn_dim)
         pose_in_dim = pose_token_dim if pose_token_dim is not None else token_dims[-1]
         self.pose_head = PoseHead(pose_in_dim, hidden_dim=512, pose_dim=7)
         self.rel_pose_embed = RelPoseEmbed(in_dim=7, embed_dim=rel_pose_embed_dim)
-        self.mask_head = MaskHead(feat_dim=fpn_dim, hidden_dim=128)
-        self.normal_head = DPTNormalHead(feat_dim=fpn_dim, pose_dim=rel_pose_embed_dim, hidden_dim=192)
+        self.mask_head = MaskHead(feat_dim=2048, hidden_dim=128)
+        self.normal_head = DPTNormalHead(in_dims=(2048, 2048, 2048,2048), pose_dim=rel_pose_embed_dim, hidden_dim=192)
 
     def _tokens_to_map(self, x, h, w):
         if x.dim() == 4:
@@ -114,9 +113,10 @@ class MultiTaskMirrorNet(nn.Module):
         return x.transpose(1, 2).reshape(b, c, hp, wp)
 
     def forward(self, images, extrinsics=None, intrinsics=None):
-        feats, aux_feats = self.encoder(x, extrinsics=extrinsics, intrinsics=intrinsics, return_aux=True)
-        print(f"Encoder output feature shapes: {[f.shape for f in feats]}")
-
+        feats, aux_feats = self.encoder(images, extrinsics=extrinsics, intrinsics=intrinsics, return_aux=True)
+        # print(f"Encoder output feature shapes: {[f.shape for f in feats[]]}")
+        B, N, C, H, W = images.shape
+        # print(f"Input images shape: {images.shape}, Number of views: {N}, Image height: {H}, Image width: {W}")
         patch_feats = []
         cam_tokens = None
         for f in feats:
@@ -133,40 +133,46 @@ class MultiTaskMirrorNet(nn.Module):
         Wp = W // self.patch_size
 
         for x in patch_feats:
+            # print(f"Original patch feature shape: {x.shape}")
             # x: [B, N, L, C]
             x = x.reshape(B, N, Hp, Wp, -1)         # [B, N, Hp, Wp, C]
             x = x.permute(0, 1, 4, 2, 3).contiguous()  # [B, N, C, Hp, Wp]
+
             feats_maps.append(x)
         
 
-        if cam_tokens is None:
-        # fallback: GAP on patch tokens
-            pose_feat = patch_feats[-1].mean(dim=2)     # [B, N, C]
-        else:
-            pose_feat = cam_tokens                      # [B, N, C]
 
-        poses = self.pose_head(pose_feat) 
+        # print(f"Patch features shapes: {[f.shape for f in feats_maps]}")
+        # print(f"Cam tokens shape: {cam_tokens.shape if cam_tokens is not None else 'N/A'}")
+
+        poses = self.pose_head(cam_tokens) 
 
         ref_pose = poses[:, self.ref_index]             # [B, pose_dim]
 
         ref_pose_expand = ref_pose.unsqueeze(1).expand_as(poses)
         rel_poses = relative_pose(ref_pose_expand, poses)  
+        # print(f"Relative poses shape: {rel_poses.shape}")
 
         mask = torch.ones(N, device=poses.device)
         mask[self.ref_index] = 0
         mask = mask.view(1, N, 1)
-        rel_pose_used = (rel_poses * mask).sum(dim=1) / (N - 1)
+        rel_pose_used = (rel_poses * mask)
 
-        rel_pose_embed = self.rel_pose_embed(rel_pose_used)
+        rel_pose_embeds = self.rel_pose_embed(rel_pose_used)
+        # print(f"Relative pose used for embedding shape: {rel_pose_used.shape}, Relative pose embedding shape: {rel_pose_embeds.shape}")
 
         feats_ref = [f[:, self.ref_index] for f in feats_maps]
-        fpn_feats = self.fpn(feats_ref)
-        mask_logits = self.mask_head(fpn_feats[0], out_hw=(H, W))
+        # print(f"Reference features shapes: {[f.shape for f in feats_ref]}")
+        #TODO: maybe use all features for mask head?
+        mask_logits = self.mask_head(feats_ref[0], out_hw=(H, W))
+        # print(f"Mask logits shape: {mask_logits.shape}")
+        # exit(0)
         normals = self.normal_head(
-        fpn_feats,
-        mask_logits,
-        rel_pose_embed,
-        out_hw=(H, W),
+            feats_maps,
+            mask_logits,
+            rel_pose_embeds,
+            out_hw=(H, W),
+            ref_index=self.ref_index,
         )
 
         return {
@@ -175,30 +181,7 @@ class MultiTaskMirrorNet(nn.Module):
             "poses": poses,
             "ref_pose": ref_pose,
             "rel_poses": rel_poses,
-            "rel_pose_embed": rel_pose_embed,
-        }
-        
-
-        poses = self.pose_head(pose_feat)
-        ref_pose = poses[:, self.ref_index]
-        rel_poses = relative_pose(ref_pose.unsqueeze(1).expand_as(poses), poses)
-        rel_pose_ref = rel_poses[:, self.ref_index]
-        rel_pose_embed = self.rel_pose_embed(rel_pose_ref)
-
-        feats_ref = [f.reshape(b, n, f.shape[1], f.shape[2], f.shape[3])[:, self.ref_index] for f in feats_by_scale]
-        fpn_feats = self.fpn(feats_ref)
-        dec_feat = fpn_feats[0]
-
-        mask_logits = self.mask_head(dec_feat, out_hw=(h, w))
-        normals = self.normal_head(dec_feat, mask_logits, rel_pose_embed, out_hw=(h, w))
-
-        return {
-            "mask_logits": mask_logits,
-            "normal": normals,
-            "poses": poses,
-            "ref_pose": ref_pose,
-            "rel_poses": rel_poses,
-            "rel_pose_embed": rel_pose_embed,
+            "rel_pose_embed": rel_pose_embeds,
         }
 
 

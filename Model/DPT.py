@@ -49,6 +49,12 @@ class DPTNormalHead(nn.Module):
         super().__init__()
         self.hidden_dim = hidden_dim
 
+        self.frame_score = nn.Sequential(
+            nn.Linear(pose_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+
         self.proj = nn.ModuleList([
             nn.Sequential(
                 nn.Conv2d(in_dim, hidden_dim, 1, bias=False),
@@ -84,33 +90,43 @@ class DPTNormalHead(nn.Module):
             nn.Conv2d(hidden_dim // 2, 3, 1),
         )
 
-    def forward(self, feats, mask_logits, rel_pose_embed, out_hw):
+    def _fuse_multiframe(self, feat, rel_pose_embed, ref_index, proj_layer):
+        B, N, C, H, W = feat.shape
+
+        feat = feat.view(B * N, C, H, W)
+        feat = proj_layer(feat)
+        feat = feat.view(B, N, self.hidden_dim, H, W)
+
+        pose_feat = self.pose_proj(rel_pose_embed)
+        feat = feat + pose_feat.unsqueeze(-1).unsqueeze(-1)
+
+        score = self.frame_score(rel_pose_embed).squeeze(-1)
+        attn = torch.softmax(score, dim=1)
+
+        fused = (feat * attn[:, :, None, None, None]).sum(dim=1)
+        fused = fused + feat[:, ref_index]
+
+        return fused
+
+    def forward(self, feats, mask_logits, rel_pose_embed, out_hw, ref_index=0):
         assert isinstance(feats, (list, tuple)) and len(feats) == 4
 
         f1, f2, f3, f4 = feats
-        b = f1.shape[0]
 
-        f1 = self.proj[0](f1)
-        f2 = self.proj[1](f2)
-        f3 = self.proj[2](f3)
-        f4 = self.proj[3](f4)
-
-        pose = self.pose_proj(rel_pose_embed).unsqueeze(-1).unsqueeze(-1)
+        f1 = self._fuse_multiframe(f1, rel_pose_embed, ref_index, self.proj[0])
+        f2 = self._fuse_multiframe(f2, rel_pose_embed, ref_index, self.proj[1])
+        f3 = self._fuse_multiframe(f3, rel_pose_embed, ref_index, self.proj[2])
+        f4 = self._fuse_multiframe(f4, rel_pose_embed, ref_index, self.proj[3])
 
         m4 = F.interpolate(mask_logits, size=f4.shape[-2:], mode="bilinear", align_corners=False)
         m3 = F.interpolate(mask_logits, size=f3.shape[-2:], mode="bilinear", align_corners=False)
         m2 = F.interpolate(mask_logits, size=f2.shape[-2:], mode="bilinear", align_corners=False)
         m1 = F.interpolate(mask_logits, size=f1.shape[-2:], mode="bilinear", align_corners=False)
 
-        p4 = pose.expand(b, -1, f4.shape[-2], f4.shape[-1])
-        p3 = pose.expand(b, -1, f3.shape[-2], f3.shape[-1])
-        p2 = pose.expand(b, -1, f2.shape[-2], f2.shape[-1])
-        p1 = pose.expand(b, -1, f1.shape[-2], f1.shape[-1])
-
-        f4 = f4 + p4 + self.mask_proj(torch.sigmoid(m4))
-        f3 = f3 + p3 + self.mask_proj(torch.sigmoid(m3))
-        f2 = f2 + p2 + self.mask_proj(torch.sigmoid(m2))
-        f1 = f1 + p1 + self.mask_proj(torch.sigmoid(m1))
+        f4 = f4 + self.mask_proj(torch.sigmoid(m4))
+        f3 = f3 + self.mask_proj(torch.sigmoid(m3))
+        f2 = f2 + self.mask_proj(torch.sigmoid(m2))
+        f1 = f1 + self.mask_proj(torch.sigmoid(m1))
 
         path4 = self.scratch_refine4(f4)
         path3 = self.scratch_refine3(path4, f3)
