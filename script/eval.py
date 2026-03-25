@@ -13,6 +13,7 @@ sys.path.append(os.path.join(BASE_DIR, '..'))
 
 from Model.Dataset import Mirror3DDataset
 from Model.model import *
+from Model.Loss import *
 
 
 def _set_seed(seed):
@@ -35,68 +36,6 @@ def _move_to_device(batch, device):
 def _normalize_normals_chw(x, eps=1e-6):
     return F.normalize(x, p=2, dim=1, eps=eps)
 
-
-def _ensure_model_out_channels(model, out_channels):
-    if not hasattr(model, "outc"):
-        raise ValueError("model must have attribute `outc` (nn.Conv2d)")
-    conv = model.outc
-    if conv.out_channels == out_channels:
-        return model
-    new_conv = torch.nn.Conv2d(conv.in_channels, out_channels, kernel_size=1, bias=True).to(conv.weight.device)
-    torch.nn.init.kaiming_normal_(new_conv.weight, nonlinearity="linear")
-    if new_conv.bias is not None:
-        torch.nn.init.zeros_(new_conv.bias)
-    model.outc = new_conv
-    return model
-
-def _forward_model(model, rgb_frames, mask, pose, flow):
-    return model(rgb_frames)
-
-
-def flow_to_rgb(flow_hw2, clip_flow=None):
-    f = flow_hw2.astype(np.float32)
-    fx = f[..., 0]
-    fy = f[..., 1]
-    mag = np.sqrt(fx * fx + fy * fy)
-    ang = np.arctan2(fy, fx)
-
-    valid = np.isfinite(mag)
-    if clip_flow is None:
-        denom = np.percentile(mag[valid], 99) if np.any(valid) else 1.0
-        denom = max(1e-6, float(denom))
-    else:
-        denom = max(1e-6, float(clip_flow))
-
-    h = (ang + np.pi) / (2.0 * np.pi)
-    s = np.clip(mag / denom, 0.0, 1.0)
-    v = s
-
-    i = np.floor(h * 6.0).astype(np.int32)
-    f_ = (h * 6.0) - i
-    p = v * (1.0 - s)
-    q = v * (1.0 - f_ * s)
-    t = v * (1.0 - (1.0 - f_) * s)
-
-    i_mod = i % 6
-    r = np.zeros_like(v)
-    g = np.zeros_like(v)
-    b = np.zeros_like(v)
-
-    m = i_mod == 0
-    r[m], g[m], b[m] = v[m], t[m], p[m]
-    m = i_mod == 1
-    r[m], g[m], b[m] = q[m], v[m], p[m]
-    m = i_mod == 2
-    r[m], g[m], b[m] = p[m], v[m], t[m]
-    m = i_mod == 3
-    r[m], g[m], b[m] = p[m], q[m], v[m]
-    m = i_mod == 4
-    r[m], g[m], b[m] = t[m], p[m], v[m]
-    m = i_mod == 5
-    r[m], g[m], b[m] = v[m], p[m], q[m]
-
-    rgb = np.stack([r, g, b], axis=-1)
-    return np.clip(rgb, 0.0, 1.0)
 
 
 def normals_to_rgb(n_chw):
@@ -125,27 +64,97 @@ def angular_error_deg(pred_chw, gt_chw, mask_hw=None, eps=1e-6):
 
 def load_ckpt_model(ckpt_path, device):
     ckpt = torch.load(ckpt_path, map_location="cpu")
-    args_in = ckpt.get("args", {})
-    num_frames = int(args_in.get("num_frames", 2))
-    use_flow = bool(args_in.get("use_flow", False)) and (num_frames > 1)
-    use_mask = bool(args_in.get("use_mask", True))
-    use_pose = (num_frames > 1)
-
-    print(num_frames, use_flow, use_mask, use_pose)
-
-    model =  NormalEstimationModel(
-        hf_name="depth-anything/da3-large",
+    model =  MultiTaskMirrorNet(
+        backbone_hf_name="depth-anything/da3-large",
         device=device,
         export_feat_layers=(5, 11, 17, 23),
         use_camera_tokens=False,
         ref_view_strategy="saddle_balanced",
     ).to(device)
 
-    # model = _ensure_model_out_channels(model, out_channels=3 * num_frames)
     state = ckpt["model"] if "model" in ckpt else ckpt
+    if any(k.startswith("module.") for k in state.keys()):
+        state = {k.replace("module.", "", 1): v for k, v in state.items()}
     model.load_state_dict(state, strict=True)
     model.to(device).eval()
-    return model, args_in
+    return model
+
+def evaluate(model, dataloader, device):
+    model.eval()
+
+    normal_errors = []
+    mask_iou = []
+    pose_rot_err = []
+    pose_trans_err = []
+
+    with torch.no_grad():
+        for batch in dataloader:
+            batch = _move_to_device(batch, device)
+
+            out = model(batch["rgb_frames"])
+
+            pred_n = F.normalize(out["normal"], dim=1)
+            gt_n = F.normalize(batch["gt_normals"], dim=1)
+
+            gt_n = gt_n[:, :3, :, :]
+
+            pred_mask = out["mask_logits"]
+            gt_mask = batch["mask"]
+
+            gt_mask = gt_mask[:, :1, :, :]
+
+
+            ang = angular_error_deg(pred_n.cpu().numpy(), gt_n.cpu().numpy(), gt_mask.cpu().numpy())
+            print(f"Batch normal MAE: {np.mean(ang):.4f} deg")
+
+            normal_errors.append(ang.reshape(ang.shape[0], -1))
+
+            pred_m = (torch.sigmoid(pred_mask) > 0.5).float()
+            gt_m = (gt_mask > 0.5).float()
+
+            inter = (pred_m * gt_m).sum(dim=[1,2,3])
+            union = (pred_m + gt_m - pred_m * gt_m).sum(dim=[1,2,3]) + 1e-6
+            iou = inter / union
+            mask_iou.append(iou.detach().cpu().numpy())
+
+            pred_pose = out["poses"]
+            gt_pose = batch["pose"]
+
+            pred_q = pred_pose[..., :4]
+            pred_t = pred_pose[..., 4:]
+
+            R_pred = quaternion_to_matrix_wxyz(pred_q)
+            R_gt = gt_pose[..., :3, :3]
+            t_gt = gt_pose[..., :3, 3]
+
+            R_rel = torch.matmul(R_pred.transpose(-1, -2), R_gt)
+            trace = R_rel[..., 0, 0] + R_rel[..., 1, 1] + R_rel[..., 2, 2]
+            cos = ((trace - 1.0) / 2.0).clamp(-1 + 1e-6, 1 - 1e-6)
+            rot_err = torch.rad2deg(torch.acos(cos))
+
+            trans_err = torch.norm(pred_t - t_gt, dim=-1)
+
+            pose_rot_err.append(rot_err.detach().cpu().numpy())
+            pose_trans_err.append(trans_err.detach().cpu().numpy())
+
+    normal_errors = np.concatenate(normal_errors)
+    results = {
+        "normal_mae": float(np.nanmean(normal_errors)),
+        "normal_rmse": float(np.sqrt(np.nanmean(normal_errors**2))),
+    }
+
+    if len(mask_iou) > 0:
+        mask_iou = np.concatenate(mask_iou)
+        results["mask_iou"] = float(np.mean(mask_iou))
+
+    if len(pose_rot_err) > 0:
+        pose_rot_err = np.concatenate(pose_rot_err)
+        pose_trans_err = np.concatenate(pose_trans_err)
+
+        results["pose_rot_deg"] = float(np.nanmean(pose_rot_err))
+        results["pose_trans_l2"] = float(np.nanmean(pose_trans_err))
+
+    return results
 
 
 def main():
@@ -155,27 +164,22 @@ def main():
     p.add_argument("--split", type=str, default="val", choices=["train", "val"])
     p.add_argument("--target_h", type=int, default=336)
     p.add_argument("--target_w", type=int, default=336)
-    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--batch_size", type=int, default=1)
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--save_dir", type=str, default="./eval")
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--error_vmax", type=float, default=30.0)
-    p.add_argument("--clip_flow", type=float, default=None)
     args = p.parse_args()
 
     os.makedirs(args.save_dir, exist_ok=True)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
-    model, train_args = load_ckpt_model(args.ckpt, device)
-    num_frames = int(train_args.get("num_frames", 2))
-    use_flow = bool(train_args.get("use_flow", False)) and (num_frames > 1)
-    use_mask = bool(train_args.get("use_mask", True))
+    model = load_ckpt_model(args.ckpt, device)
 
     ds = Mirror3DDataset(
         DIR=args.data_root,
         target_size=(args.target_h, args.target_w),
         is_train=(args.split == "train"),
-        num_frames=num_frames
     )
     loader = DataLoader(
         ds,
@@ -186,112 +190,54 @@ def main():
         drop_last=False,
     )
 
-    batch = next(iter(loader))
-    rgb = batch["rgb_frames"].to(device, non_blocking=True)
-    gt = batch["gt_normals"]
-    mask = batch.get("mask", None)
-    pose = batch.get("pose", None)
-    flow = batch.get("flow", None)
+    results = evaluate(model, loader, device)
+    print("Evaluation Results:")
+    for k, v in results.items():
+        print(f"{k}: {v:.4f}")
 
-    if num_frames == 1:
-        rgb_in = rgb[:, :3]
-        pose_in = None
-        flow_in = None
-    else:
-        rgb_in = rgb[:, : (3 * num_frames)]
-        rgb_in = rgb_in.view(rgb_in.shape[0], num_frames, 3, rgb_in.shape[2], rgb_in.shape[3])
-        pose_in = pose.to(device, non_blocking=True) if pose is not None else None
-        flow_in = flow.to(device, non_blocking=True) if (use_flow and flow is not None) else None
 
-    mask_in = None
-    if use_mask:
-        if mask is None:
-            raise ValueError("mask required but missing in batch")
-    if mask.dim() == 3:
-        mask_in = mask.unsqueeze(1)
-    else:
-        mask_in = mask
-    mask_in = mask_in.to(device, non_blocking=True)
-
-    with torch.no_grad():
-        pred = _forward_model(model, rgb_in, mask_in, pose_in, flow_in)
-
-    pred = pred[:, :3, :, :]
-    pred = F.normalize(pred, p=2, dim=1)
-
-    b, c, h, w = pred.shape
-    
-    pred_np = pred.detach().float().cpu().numpy()          # (B,3,H,W)
-    gt_np = gt[:, :3, :, :].detach().float().cpu().numpy() # (B,3,H,W)
-
-    mask_np = None
-    if mask is not None:
-        mask_np = mask[:, 0, :, :].detach().float().cpu().numpy()   # (B,H,W)
-
-    rgb_np = rgb.detach().float().cpu().numpy()
-    rgb_ref_np = []
-    for i in range(b):
-        ref = rgb_np[i, :3, :, :]
-        ref = np.transpose(ref, (1, 2, 0))
-        rgb_ref_np.append(ref)
-    rgb_ref_np = np.stack(rgb_ref_np, axis=0)
-    rgb_ref_np = np.clip(rgb_ref_np, 0.0, 1.0)
-
-    nrows = b
-    ncols = 4
-    fig = plt.figure(figsize=(4 * ncols, 4 * nrows))
-
-    mae_list = []
-    for i in range(b):
-        gt_i = gt_np[i]
-        pred_i = pred_np[i]
-        m_i = mask_np[i] if mask_np is not None else None
-        err = angular_error_deg(pred_i, gt_i, m_i)
-        mae = float(np.nanmean(err))
-        mae_list.append(mae)
-
-        rgb_i = rgb_ref_np[i]
-        
-        gt_rgb = normals_to_rgb(gt_i)
-        pred_rgb = normals_to_rgb(pred_i)
-
-        ax = fig.add_subplot(nrows, ncols, i * ncols + 1)
-        ax.imshow(rgb_i)
-        ax.set_title(f"RGB ref [{i}]")
-        ax.axis("off")
-
-        ax = fig.add_subplot(nrows, ncols, i * ncols + 3)
-        ax.imshow(gt_rgb)
-        ax.set_title("Normal GT")
-        ax.axis("off")
-
-        ax = fig.add_subplot(nrows, ncols, i * ncols + 4)
-        ax.imshow(pred_rgb)
-        ax.set_title("Normal Pred")
-        ax.axis("off")
-
-        ax = fig.add_subplot(nrows, ncols, i * ncols + 2)
-        im = ax.imshow(err, vmin=0.0, vmax=args.error_vmax)
-        ax.set_title(f"Error (deg)\nMAE={mae:.3f}")
-        ax.axis("off")
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-
-    fig.tight_layout()
-    out_path = os.path.join(args.save_dir, "one_batch_vis.png")
-    fig.savefig(out_path, dpi=200)
-    plt.close(fig)
-
-    with open(os.path.join(args.save_dir, "one_batch_summary.txt"), "w") as f:
-        f.write(f"ckpt: {args.ckpt}\n")
-        f.write(f"data_root: {args.data_root}\n")
-        f.write(f"split: {args.split}\n")
-        f.write(f"batch_size: {args.batch_size}\n")
-        f.write(f"num_frames: {num_frames}\n")
-        f.write(f"use_mask: {use_mask}\n")
-        f.write(f"use_flow: {use_flow}\n")
-        f.write(f"mean_MAE_deg(one_batch): {float(np.mean(mae_list)):.6f}\n")
-        f.write(f"median_MAE_deg(one_batch): {float(np.median(mae_list)):.6f}\n")
 
 
 if __name__ == "__main__":
     main()
+
+
+
+    # for i in range(b):
+    #     gt_i = gt_np[i]
+    #     pred_i = pred_np[i]
+    #     m_i = mask_np[i] if mask_np is not None else None
+    #     err = angular_error_deg(pred_i, gt_i, m_i)
+    #     mae = float(np.nanmean(err))
+    #     mae_list.append(mae)
+
+    #     rgb_i = rgb_ref_np[i]
+        
+    #     gt_rgb = normals_to_rgb(gt_i)
+    #     pred_rgb = normals_to_rgb(pred_i)
+
+    #     ax = fig.add_subplot(nrows, ncols, i * ncols + 1)
+    #     ax.imshow(rgb_i)
+    #     ax.set_title(f"RGB ref [{i}]")
+    #     ax.axis("off")
+
+    #     ax = fig.add_subplot(nrows, ncols, i * ncols + 3)
+    #     ax.imshow(gt_rgb)
+    #     ax.set_title("Normal GT")
+    #     ax.axis("off")
+
+    #     ax = fig.add_subplot(nrows, ncols, i * ncols + 4)
+    #     ax.imshow(pred_rgb)
+    #     ax.set_title("Normal Pred")
+    #     ax.axis("off")
+
+    #     ax = fig.add_subplot(nrows, ncols, i * ncols + 2)
+    #     im = ax.imshow(err, vmin=0.0, vmax=args.error_vmax)
+    #     ax.set_title(f"Error (deg)\nMAE={mae:.3f}")
+    #     ax.axis("off")
+    #     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+    # fig.tight_layout()
+    # out_path = os.path.join(args.save_dir, "one_batch_vis.png")
+    # fig.savefig(out_path, dpi=200)
+    # plt.close(fig)

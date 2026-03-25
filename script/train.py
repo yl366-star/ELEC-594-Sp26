@@ -21,7 +21,6 @@ import math
 import time
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, random_split
-# multiple gpus
 from torch.nn.parallel import DistributedDataParallel as DDP
 import subprocess
 
@@ -105,10 +104,6 @@ def train_main():
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
-    # use_flow = bool(args.use_flow) and (args.num_frames > 1)
-    # use_pose = (args.num_frames > 1)
-    # use_mask = bool(args.use_mask)
-
     target_size = (args.target_h, args.target_w)
 
     full_ds = Mirror3DDataset(DIR=args.data_root, target_size=target_size, is_train=True, max_frames=args.max_frames, min_frames=args.min_frames)
@@ -171,7 +166,6 @@ def train_main():
             gt = batch["gt_normals"]
             mask = batch["mask"] 
             pose_in = batch.get("pose", None)
-            # flow_in = batch.get("flow", None) if use_flow else None
 
             with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
                 prediction = model(rgb)
@@ -180,19 +174,10 @@ def train_main():
                 poses = prediction["poses"] 
                 mask_logits = prediction["mask_logits"] 
 
-                # print(pred.shape)
-                # print(poses.shape)
-                # print(mask_logits.shape)
-
-                # print(pose_in.shape)
-
 
 
                 vm = mask[:, :1, :, :]
-                # print(vm.shape if vm is not None else None)
                 gt = gt[:, :3, :, :]
-                # print(gt.shape)
-                # print(pred.shape)
 
                 loss, parts = combined_mirror_geometry_loss(
                     pred_normals=pred,
