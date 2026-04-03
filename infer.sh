@@ -1,0 +1,1 @@
+python inference.py --ckpt "/rhf/yl366/ckpts/MirrorNormal/train_20260324_174957/best.pt" --data_root "/rhf/yl366/realdata/Group1" --save_dir "/rhf/yl366/realdata_result"

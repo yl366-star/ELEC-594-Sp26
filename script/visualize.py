@@ -3,35 +3,123 @@ import numpy as np
 import matplotlib.pyplot as plt
 from torch.utils.data import DataLoader
 from scipy.interpolate import griddata
+import imageio.v2 as imageio
+import os
+import glob
+import json
+import cv2
 
-# 引入之前的定义 (确保这些类在当前文件中可见，或者import进来)
-from train import SpecularPatchDataset, SpecularFlowNet
+
+
+def _load_rgb_from_npz(npz_path):
+    data = np.load(npz_path, allow_pickle=True)
+    img = cv2.imdecode(data["colors"], cv2.IMREAD_COLOR)
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    return img
 
 def normal_to_rgb(normals):
-    """
-    将 [-1, 1] 的法向转换为 [0, 1] 的 RGB 颜色用于显示
-    """
-    # 1. 归一化 (防止预测出的向量长度不为1)
-    norm = np.linalg.norm(normals, axis=1, keepdims=True)
+    normals = normals.astype(np.float32)
+    norm = np.linalg.norm(normals, axis=-1, keepdims=True)
     normals = normals / (norm + 1e-8)
+    rgb = (normals + 1.0) / 2.0
+    return np.clip(rgb, 0.0, 1.0)
+
+
+def visualize_normals(data_path, idx=0, split="test", save_dir=None):
+    json_path = os.path.join(data_path, f"{split}.json")
+    with open(json_path, "r") as f:
+        scene_names = json.load(f)
+
+    scene_name = scene_names[idx]
+    scene_dir = os.path.join(data_path, scene_name)
+    npz_files = sorted(
+        glob.glob(os.path.join(scene_dir, "*.npz")),
+        key=lambda x: int(os.path.splitext(os.path.basename(x))[0])
+    )
+
+    if len(npz_files) == 0:
+        raise FileNotFoundError(f"No .npz files found in {scene_dir}")
+
+    normals_rgb = []
+
+    for i, npz_file in enumerate(npz_files):
+        data = np.load(npz_file, allow_pickle=True)
+        normals = data["normals"]  # 应该是 [H, W, 3]
+
+        rgb = normal_to_rgb(normals)
+        rgb = (rgb * 255).astype(np.uint8)
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+        if save_dir is None:
+            save_dir = os.path.join(data_path, "normal_visualizations")
+        os.makedirs(save_dir, exist_ok=True)
+
+        save_path = os.path.join(save_dir, f"{split}_scene_{idx:03d}_normal_{i:03d}.png")
+        cv2.imwrite(save_path, bgr)
+
+        normals_rgb.append(rgb)
+
+    # save all normals as a gif
+    gif_path = os.path.join(save_dir, f"{split}_scene_{idx:03d}_normals.gif")
+    imageio.mimsave(gif_path, normals_rgb, fps=15, loop=0)
+
     
-    # 2. 映射: (-1, 1) -> (0, 1)
-    # y轴反转通常会让可视化更符合直觉 (Green up)
-    rgb = (normals + 1) / 2.0
     
-    # 3. 补齐 Z 轴 (如果你预测的是 2D nx, ny)
-    # nz = sqrt(1 - nx^2 - ny^2)
-    nx = normals[:, 0]
-    ny = normals[:, 1]
-    nz = np.sqrt(np.maximum(1 - nx**2 - ny**2, 0))
-    
-    return np.stack([nx, ny, nz], axis=1) # [-1, 1]
-    # return np.stack([(nx+1)/2, (ny+1)/2, nz], axis=1) # [0, 1] RGB visualization
+
+
+
+def visualize_scene(data_path, idx=0, split="test", frame_indices=None, save_dir=None, fps=15, resize=None, save_pngs=False):
+    json_path = os.path.join(data_path, f"{split}.json")
+    with open(json_path, "r") as f:
+        scene_names = json.load(f)
+
+    scene_name = scene_names[idx]
+    scene_dir = os.path.join(data_path, scene_name)
+
+    npz_files = sorted(
+        glob.glob(os.path.join(scene_dir, "*.npz")),
+        key=lambda x: int(os.path.splitext(os.path.basename(x))[0])
+    )
+
+    if len(npz_files) == 0:
+        raise FileNotFoundError(f"No .npz files found in {scene_dir}")
+
+    if frame_indices is None:
+        frame_indices = list(range(len(npz_files)))
+
+    frames = []
+    for i in frame_indices:
+        if i < 0 or i >= len(npz_files):
+            continue
+        img = _load_rgb_from_npz(npz_files[i])
+        if resize is not None:
+            w, h = resize
+            img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+        frames.append(img)
+
+    if len(frames) == 0:
+        raise ValueError("No valid frames were loaded")
+
+    if save_dir is None:
+        save_dir = os.path.join(data_path, "scene_gifs")
+    os.makedirs(save_dir, exist_ok=True)
+
+    if save_pngs:
+        png_dir = os.path.join(save_dir, f"{split}_scene_{idx:03d}_frames")
+        os.makedirs(png_dir, exist_ok=True)
+        for i, frame in enumerate(frames):
+            png_path = os.path.join(png_dir, f"frame_{i:03d}.png")
+            cv2.imwrite(png_path, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+
+    gif_path = os.path.join(save_dir, f"{split}_scene_{idx:03d}.gif")
+    imageio.mimsave(gif_path, frames, fps=fps, loop=0)
+    return gif_path
+
 
 def visualize_scene_inference(
     model_path, 
     data_path, 
-    target_scene_id=0, # 你想看第几个场景的结果？
+    target_scene_id=0, 
     img_h=512, 
     img_w=512
 ):
@@ -166,9 +254,10 @@ def visualize_scene_inference(
 
 # --- 运行 ---
 if __name__ == "__main__":
-    # 确保你有训练好的模型权重
-    model_path = "model_epoch_wc_49.pth" 
-    data_path = "/shared/yl366/Mirror3D/mirror3d_test_data.npz"
-    
-    # 只要改这里的 ID 就能看不同镜子的效果
-    visualize_scene_inference(model_path, data_path, target_scene_id=0)
+    data_path = '/rhf/yl366/Mirror3D/'
+#    gif1 = visualize_scene(data_path, idx=0, split="test", save_dir="./gifs", resize=(512, 512), save_pngs=True)
+#    gif2 = visualize_scene(data_path, idx=1, split="test", save_dir="./gifs", resize=(512, 512), save_pngs=True)
+#    gif3 = visualize_scene(data_path, idx=2, split="test", save_dir="./gifs", resize=(512, 512), save_pngs=True)
+    visualize_normals(data_path, idx=0, split="test", save_dir="./normal_visualizations")
+    visualize_normals(data_path, idx=1, split="test", save_dir="./normal_visualizations")
+    visualize_normals(data_path, idx=2, split="test", save_dir="./normal_visualizations")

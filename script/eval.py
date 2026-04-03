@@ -79,7 +79,7 @@ def load_ckpt_model(ckpt_path, device):
     model.to(device).eval()
     return model
 
-def evaluate(model, dataloader, device):
+def evaluate(model, dataloader, device, visualize=False):
     model.eval()
 
     normal_errors = []
@@ -137,6 +137,62 @@ def evaluate(model, dataloader, device):
             pose_rot_err.append(rot_err.detach().cpu().numpy())
             pose_trans_err.append(trans_err.detach().cpu().numpy())
 
+            out = out.cpu().numpy()
+            # save out 
+
+            if visualize:
+                # visualize one batch
+                b = batch["rgb_frames"].shape[0]
+                nrows = b
+                ncols = 4
+                fig = plt.figure(figsize=(ncols * 4, nrows * 4))
+
+                rgb_ref_np = batch["rgb_frames"][:, -3:, :, :].cpu().numpy()
+
+                gt_np = gt_n.cpu().numpy()
+                pred_np = pred_n.cpu().numpy()
+                mask_np = gt_mask.cpu().numpy()
+
+                for i in range(b):
+                    gt_i = gt_np[i]
+                    pred_i = pred_np[i]
+                    m_i = mask_np[i] if mask_np is not None else None
+                    err = angular_error_deg(pred_i, gt_i, m_i)
+                    mae = float(np.nanmean(err))
+
+                    rgb_i = rgb_ref_np[i]
+                    
+                    gt_rgb = normals_to_rgb(gt_i)
+                    pred_rgb = normals_to_rgb(pred_i)
+
+                    ax = fig.add_subplot(nrows, ncols, i * ncols + 1)
+                    ax.imshow(rgb_i)
+                    ax.set_title(f"RGB ref [{i}]")
+                    ax.axis("off")
+
+                    ax = fig.add_subplot(nrows, ncols, i * ncols + 3)
+                    ax.imshow(gt_rgb)
+                    ax.set_title("Normal GT")
+                    ax.axis("off")
+
+                    ax = fig.add_subplot(nrows, ncols, i * ncols + 4)
+                    ax.imshow(pred_rgb)
+                    ax.set_title("Normal Pred")
+                    ax.axis("off")
+
+                    ax = fig.add_subplot(nrows, ncols, i * ncols + 2)
+                    im = ax.imshow(err, vmin=0.0, vmax=30.0)
+                    ax.set_title(f"Error (deg)\nMAE={mae:.3f}")
+                    ax.axis("off")
+                    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+                fig.tight_layout()
+                out_path = os.path.join(args.save_dir, f"batch_vis_{i}.png")
+                fig.savefig(out_path, dpi=200)
+                plt.close(fig)
+            
+
+
     normal_errors = np.concatenate(normal_errors)
     results = {
         "normal_mae": float(np.nanmean(normal_errors)),
@@ -166,7 +222,7 @@ def main():
     p.add_argument("--target_w", type=int, default=336)
     p.add_argument("--batch_size", type=int, default=1)
     p.add_argument("--num_workers", type=int, default=4)
-    p.add_argument("--save_dir", type=str, default="./eval")
+    p.add_argument("--save_dir", type=str, default="./rhf/yl366/eval_results/MirrorNormal")
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--error_vmax", type=float, default=30.0)
     args = p.parse_args()
