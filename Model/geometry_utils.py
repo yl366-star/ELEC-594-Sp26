@@ -124,3 +124,14 @@ def quaternion_to_matrix_wxyz(q):
 
     return R.view(q.shape[:-1] + (3, 3))
 
+def calculate_rel_pose(ref_pose, tgt_pose):
+    q_ref = ref_pose[..., :4]
+    t_ref = ref_pose[..., 4:]
+    q_tgt = tgt_pose[..., :4]
+    t_tgt = tgt_pose[..., 4:]
+
+    q_rel = quat_mul(quat_conj(q_ref), q_tgt)
+    t_rel = quat_rotate(quat_conj(q_ref), t_tgt - t_ref)
+
+    return torch.cat([q_rel, t_rel], dim=-1)
+

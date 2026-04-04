@@ -2,10 +2,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
 
 class ResidualConvUnit(nn.Module):
     def __init__(self, dim):
@@ -42,18 +38,11 @@ class FeatureFusionBlock(nn.Module):
 class DPTNormalHead(nn.Module):
     def __init__(
         self,
-        in_dims=(1536, 1536, 1536, 1536),
-        pose_dim=128,
+        in_dims=(2048, 2048, 2048, 2048),
         hidden_dim=256,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
-
-        self.frame_score = nn.Sequential(
-            nn.Linear(pose_dim, hidden_dim // 2),
-            nn.GELU(),
-            nn.Linear(hidden_dim // 2, 1),
-        )
 
         self.proj = nn.ModuleList([
             nn.Sequential(
@@ -62,12 +51,6 @@ class DPTNormalHead(nn.Module):
             )
             for in_dim in in_dims
         ])
-
-        self.pose_proj = nn.Sequential(
-            nn.Linear(pose_dim, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim),
-        )
 
         self.mask_proj = nn.Sequential(
             nn.Conv2d(1, hidden_dim, 3, padding=1, bias=False),
@@ -90,43 +73,58 @@ class DPTNormalHead(nn.Module):
             nn.Conv2d(hidden_dim // 2, 3, 1),
         )
 
-    def _fuse_multiframe(self, feat, rel_pose_embed, ref_index, proj_layer):
-        B, N, C, H, W = feat.shape
-
-        feat = feat.view(B * N, C, H, W)
+    def _proj_feat(self, feat, proj_layer):
+        B, Fm, C, H, W = feat.shape
+        feat = feat.reshape(B * Fm, C, H, W)
         feat = proj_layer(feat)
-        feat = feat.view(B, N, self.hidden_dim, H, W)
+        feat = feat.reshape(B, Fm, self.hidden_dim, H, W)
+        return feat
 
-        pose_feat = self.pose_proj(rel_pose_embed)
-        feat = feat + pose_feat.unsqueeze(-1).unsqueeze(-1)
-
-        score = self.frame_score(rel_pose_embed).squeeze(-1)
-        attn = torch.softmax(score, dim=1)
-
-        fused = (feat * attn[:, :, None, None, None]).sum(dim=1)
-        fused = fused + feat[:, ref_index]
-
-        return fused
-
-    def forward(self, feats, mask_logits, rel_pose_embed, out_hw, ref_index=0):
+    def forward(self, feats, mask_logits, out_hw):
         assert isinstance(feats, (list, tuple)) and len(feats) == 4
 
+        feats = [feat if feat.dim() == 5 else feat.unsqueeze(0) for feat in feats]
         f1, f2, f3, f4 = feats
 
-        f1 = self._fuse_multiframe(f1, rel_pose_embed, ref_index, self.proj[0])
-        f2 = self._fuse_multiframe(f2, rel_pose_embed, ref_index, self.proj[1])
-        f3 = self._fuse_multiframe(f3, rel_pose_embed, ref_index, self.proj[2])
-        f4 = self._fuse_multiframe(f4, rel_pose_embed, ref_index, self.proj[3])
+        f1 = self._proj_feat(f1, self.proj[0])
+        f2 = self._proj_feat(f2, self.proj[1])
+        f3 = self._proj_feat(f3, self.proj[2])
+        f4 = self._proj_feat(f4, self.proj[3])
 
-        m4 = F.interpolate(mask_logits, size=f4.shape[-2:], mode="bilinear", align_corners=False)
-        m3 = F.interpolate(mask_logits, size=f3.shape[-2:], mode="bilinear", align_corners=False)
-        m2 = F.interpolate(mask_logits, size=f2.shape[-2:], mode="bilinear", align_corners=False)
-        m1 = F.interpolate(mask_logits, size=f1.shape[-2:], mode="bilinear", align_corners=False)
+        B, Fm, _, _, _ = f1.shape
 
-        f4 = f4 + self.mask_proj(torch.sigmoid(m4))
-        f3 = f3 + self.mask_proj(torch.sigmoid(m3))
-        f2 = f2 + self.mask_proj(torch.sigmoid(m2))
-        f1 = f1 + self.mask_proj(torch.sigmoid(m1))
+        def resize_mask(mask, size):
+            if mask.dim() == 4:
+                mask = mask.unsqueeze(0)
+            mask = mask.reshape(B * Fm, 1, mask.shape[-2], mask.shape[-1])
+            mask = F.interpolate(mask, size=size, mode="bilinear", align_corners=False)
+            return mask.reshape(B, Fm, 1, size[0], size[1])
+
+        m4 = resize_mask(mask_logits, f4.shape[-2:])
+        m3 = resize_mask(mask_logits, f3.shape[-2:])
+        m2 = resize_mask(mask_logits, f2.shape[-2:])
+        m1 = resize_mask(mask_logits, f1.shape[-2:])
+
+        def add_mask(feat, mask):
+            B, Fm, C, H, W = feat.shape
+            feat = feat.reshape(B * Fm, C, H, W)
+            mask = mask.reshape(B * Fm, 1, H, W)
+            feat = feat + self.mask_proj(torch.sigmoid(mask))
+            return feat.reshape(B, Fm, C, H, W)
+
+        f4 = add_mask(f4, m4)
+        f3 = add_mask(f3, m3)
+        f2 = add_mask(f2, m2)
+        f1 = add_mask(f1, m1)
+
+        def flatten_bt(x):
+            B, Fm, C, H, W = x.shape
+            return x.reshape(B * Fm, C, H, W)
+
+        f4 = flatten_bt(f4)
+        f3 = flatten_bt(f3)
+        f2 = flatten_bt(f2)
+        f1 = flatten_bt(f1)
 
         path4 = self.scratch_refine4(f4)
         path3 = self.scratch_refine3(path4, f3)
@@ -136,5 +134,6 @@ class DPTNormalHead(nn.Module):
         out = self.out_conv(path1)
         out = F.interpolate(out, size=out_hw, mode="bilinear", align_corners=False)
         out = F.normalize(out, p=2, dim=1, eps=1e-6)
-        return out
+        out = out.reshape(B, Fm, 3, out_hw[0], out_hw[1])
 
+        return out

@@ -1,417 +1,269 @@
 import torch
 import torch.nn as nn
-from depth_anything_3.api import DepthAnything3
+import os
+import sys
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# print(f"Base directory: {BASE_DIR}")
+sys.path.append(os.path.join(BASE_DIR, "external/vggt"))
+
 from Model.geometry_utils import *
-from Model.DPT import *
 import torch.nn.functional as F
 from Model.blocks import *
+from Model.Normal import *
+from Model.VGGT import *
+from Model.Mask import *
+from vggt.models.vggt import VGGT
+from Model.fusion import FusionModule
+from Model.track_encoder import TrajectoryTokenEncoder, RelPoseEmbed
+from typing import List, Optional, Tuple, Union
 
 
-class FPNDecoder(nn.Module):
-    def __init__(self, in_dims, out_dim=256):
-        super().__init__()
-        self.lats = nn.ModuleList([nn.Conv2d(d, out_dim, 1) for d in in_dims])
-        self.smooth = nn.ModuleList([ConvGNAct(out_dim, out_dim) for _ in in_dims])
-
-    def forward(self, feats_2d):
-        xs = [lat(f) for lat, f in zip(self.lats, feats_2d)]
-        y = xs[-1]
-        outs = [None] * len(xs)
-        outs[-1] = self.smooth[-1](y)
-        for i in range(len(xs) - 2, -1, -1):
-            y = F.interpolate(y, size=xs[i].shape[-2:], mode="bilinear", align_corners=False) + xs[i]
-            outs[i] = self.smooth[i](y)
-        return outs
-
-
-class MaskHead(nn.Module):
-    def __init__(self, feat_dim=256, hidden_dim=128):
-        super().__init__()
-        self.head = nn.Sequential(
-            ConvGNAct(feat_dim, hidden_dim),
-            ConvGNAct(hidden_dim, hidden_dim),
-            nn.Conv2d(hidden_dim, 1, 1),
-        )
-
-    def forward(self, feat, out_hw):
-        x = self.head(feat)
-        x = F.interpolate(x, size=out_hw, mode="bilinear", align_corners=False)
-        return x
-
-
-
-class PoseHead(nn.Module):
-    def __init__(self, in_dim, hidden_dim=512, pose_dim=7):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, pose_dim),
-        )
-
-    def forward(self, x):
-        y = self.net(x)
-        q = F.normalize(y[..., :4], p=2, dim=-1, eps=1e-6)
-        t = y[..., 4:]
-        return torch.cat([q, t], dim=-1)
-
-
-class RelPoseEmbed(nn.Module):
-    def __init__(self, in_dim=7, embed_dim=128):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, embed_dim),
-            nn.GELU(),
-            nn.Linear(embed_dim, embed_dim),
-        )
-
-    def forward(self, rel_pose_7d):
-        return self.net(rel_pose_7d)
-
-
-
-
-
-class MultiTaskMirrorNet(nn.Module):
+class WholeModel(nn.Module):
     def __init__(
         self,
-        backbone_hf_name="depth-anything/da3-large",
-        export_feat_layers=(5, 11, 17, 23),
-        device="cuda",
-        use_camera_tokens=False,
-        ref_view_strategy="saddle_balanced",
+        encoder,
         patch_size=14,
-        token_dims=(256, 512, 1024, 2048),
-        fpn_dim=256,
-        pose_token_dim=None,
-        rel_pose_embed_dim=128, 
-        ref_index=-1,
+        patch_start_idx=5,
+        mask_in_dim=(2048, 2048, 2048, 2048),
+        normal_in_dims=(2048, 2048, 2048, 2048),
+        pose_in_dim=7,
+        pose_embed_dim=128,
+        track_embed_dim=128,
+        out_channels: List[int] = [256, 512, 1024, 1024],
+        intermediate_layer_idx: List[int] = [4, 11, 17, 23],
     ):
         super().__init__()
-        self.encoder = FrozenDA3Encoder(
-            hf_name=backbone_hf_name,
-            device=device,
-            export_feat_layers=export_feat_layers,
-            use_camera_tokens=use_camera_tokens,
-            ref_view_strategy=ref_view_strategy,
-        )
+        self.encoder = encoder
         self.patch_size = patch_size
-        self.ref_index = ref_index
-        pose_in_dim = pose_token_dim if pose_token_dim is not None else token_dims[-1]
-        self.pose_head = PoseHead(pose_in_dim, hidden_dim=512, pose_dim=7)
-        self.rel_pose_embed = RelPoseEmbed(in_dim=7, embed_dim=rel_pose_embed_dim)
-        self.mask_head = MaskHead(feat_dim=2048, hidden_dim=128)
-        self.normal_head = DPTNormalHead(in_dims=(2048, 2048, 2048,2048), pose_dim=rel_pose_embed_dim, hidden_dim=192)
+        self.patch_start_idx = patch_start_idx
+        self.intermediate_layer_idx = intermediate_layer_idx
+        self.out_channels = out_channels
 
-    def _tokens_to_map(self, x, h, w):
-        if x.dim() == 4:
-            return x
-        b, l, c = x.shape
-        hp, wp = h // self.patch_size, w // self.patch_size
-        return x.transpose(1, 2).reshape(b, c, hp, wp)
-
-    def forward(self, images, extrinsics=None, intrinsics=None):
-        feats, aux_feats = self.encoder(images, extrinsics=extrinsics, intrinsics=intrinsics, return_aux=True)
-        # print(f"Encoder output feature shapes: {[f.shape for f in feats[]]}")
-        B, N, C, H, W = images.shape
-        # print(f"Input images shape: {images.shape}, Number of views: {N}, Image height: {H}, Image width: {W}")
-        patch_feats = []
-        cam_tokens = None
-        for f in feats:
-            if isinstance(f, tuple):
-                patch, global_token = f
-                patch_feats.append(patch)           # [B, N, L, C]
-                cam_tokens = global_token           # [B, N, C] (take last)
-            else:
-                patch_feats.append(f)
-        
-
-        feats_maps = []
-        Hp = H // self.patch_size
-        Wp = W // self.patch_size
-
-        for x in patch_feats:
-            # print(f"Original patch feature shape: {x.shape}")
-            # x: [B, N, L, C]
-            x = x.reshape(B, N, Hp, Wp, -1)         # [B, N, Hp, Wp, C]
-            x = x.permute(0, 1, 4, 2, 3).contiguous()  # [B, N, C, Hp, Wp]
-
-            feats_maps.append(x)
-        
-
-
-        # print(f"Patch features shapes: {[f.shape for f in feats_maps]}")
-        # print(f"Cam tokens shape: {cam_tokens.shape if cam_tokens is not None else 'N/A'}")
-
-        poses = self.pose_head(cam_tokens) 
-
-        ref_pose = poses[:, self.ref_index]             # [B, pose_dim]
-
-        ref_pose_expand = ref_pose.unsqueeze(1).expand_as(poses)
-        rel_poses = relative_pose(ref_pose_expand, poses)  
-        # print(f"Relative poses shape: {rel_poses.shape}")
-
-        mask = torch.ones(N, device=poses.device)
-        mask[self.ref_index] = 0
-        mask = mask.view(1, N, 1)
-        rel_pose_used = (rel_poses * mask)
-
-        rel_pose_embeds = self.rel_pose_embed(rel_pose_used)
-        # print(f"Relative pose used for embedding shape: {rel_pose_used.shape}, Relative pose embedding shape: {rel_pose_embeds.shape}")
-
-        feats_ref = [f[:, self.ref_index] for f in feats_maps]
-        # print(f"Reference features shapes: {[f.shape for f in feats_ref]}")
-        #TODO: maybe use all features for mask head?
-        mask_logits = self.mask_head(feats_ref[0], out_hw=(H, W))
-        # print(f"Mask logits shape: {mask_logits.shape}")
-        # exit(0)
-        normals = self.normal_head(
-            feats_maps,
-            mask_logits,
-            rel_pose_embeds,
-            out_hw=(H, W),
-            ref_index=self.ref_index,
+        self.mask_head = MaskDecoderHead(
+            in_dims=mask_in_dim,
+            hidden_dim=512,
+            num_groups=8,
         )
+        self.normal_head = DPTNormalHead(
+            in_dims=normal_in_dims,
+            hidden_dim=256,
+        )
+        self.fusion_block = nn.ModuleList([
+            FusionModule(
+                num_blocks=2,
+                image_dim=2048,
+                track_dim=track_embed_dim,
+                embed_dim=256,
+                num_heads=8,
+                ff_dim=1024,
+                out_dim=2048,
+                dropout=0.0,
+            )
+            for _ in intermediate_layer_idx
+        ])
+
+        self.track_encoder = TrajectoryTokenEncoder(
+            pose_dim=pose_embed_dim,
+            embed_dim=track_embed_dim,
+        )
+        self.pose_embed = RelPoseEmbed(
+            in_dim=pose_in_dim,
+            embed_dim=pose_embed_dim,
+        )
+
+    def _prepare_pose_params(self, pose_params):
+        if pose_params is None:
+            return None
+        if pose_params.size(-1) < 7:
+            raise ValueError(f"pose params last dim must be >= 7, got {pose_params.shape}")
+        if pose_params.size(-1) > 7:
+            pose_params = pose_params[..., :7]
+        return pose_params
+
+    def _relative_pose(self, pose_params):
+        ref_t = pose_params[:, :1, :3]
+        ref_q = pose_params[:, :1, 3:7]
+
+        rel_t = pose_params[:, :, :3] - ref_t
+        rel_q = pose_params[:, :, 3:7]
+        rel_q = rel_q / (rel_q.norm(dim=-1, keepdim=True) + 1e-8)
+
+        return torch.cat([rel_t, rel_q], dim=-1)
+
+    def _tokens_to_map(self, tokens, img_h, img_w):
+        if isinstance(tokens, (tuple, list)):
+            tokens = tokens[0]
+        if tokens.dim() != 4:
+            raise ValueError(f"Expected [B, S, T, C], got {tokens.shape}")
+
+        b, s, t, c = tokens.shape
+        hp = img_h // self.patch_size
+        wp = img_w // self.patch_size
+        num_patch = hp * wp
+        needed = self.patch_start_idx + num_patch
+
+        if img_h % self.patch_size != 0 or img_w % self.patch_size != 0:
+            raise ValueError(
+                f"Input resolution ({img_h}, {img_w}) must be divisible by patch_size={self.patch_size}"
+            )
+        if t < needed:
+            raise ValueError(
+                f"Token length mismatch: got T={t}, but need at least {needed} "
+                f"(patch_start_idx={self.patch_start_idx}, num_patch={num_patch})"
+            )
+
+        x = tokens[:, :, self.patch_start_idx:self.patch_start_idx + num_patch, :]
+        x = x.reshape(b * s, hp, wp, c).permute(0, 3, 1, 2).contiguous()
+        return x, hp, wp
+
+    def _build_multiscale_feats(self, aggregated_tokens_list, img_h, img_w):
+        selected = [aggregated_tokens_list[idx] for idx in self.intermediate_layer_idx]
+        feat_maps = []
+
+        for feat in selected:
+            fmap, hp, wp = self._tokens_to_map(feat, img_h, img_w)
+            feat_maps.append(fmap)
+
+        return feat_maps, (hp, wp)
+
+    def forward(self, x, grid_size=20, use_gt_camera=False, gt_camera_params=None):
+        b, s, _, h_img, w_img = x.shape
+
+        with torch.no_grad():
+            encoder_outputs = self.encoder(x, grid_size=grid_size)
+
+        aggregated_tokens_list = encoder_outputs["aggregated_tokens_list"]
+        tracks = encoder_outputs["track"]
+        vis = encoder_outputs["vis"]
+        conf = encoder_outputs["conf"]
+        pose_pred = encoder_outputs["pose_enc"]
+
+        if use_gt_camera:
+            pose_params = self._prepare_pose_params(gt_camera_params)
+            if pose_params is None:
+                raise ValueError("gt_camera_params must be provided when use_gt_camera=True")
+        else:
+            pose_params = self._prepare_pose_params(pose_pred)
+
+        rel_pose = self._relative_pose(pose_params)
+        print(f"Relative pose shape: {rel_pose.shape}")
+
+        # pose_feat = self.pose_embed(rel_pose)
+
+        track_tokens = self.track_encoder(
+            tracks=tracks,
+            vis=vis,
+            conf=conf,
+            pose_7d = rel_pose,
+        )
+
+        multiscale_feats, patch_hw = self._build_multiscale_feats(
+            aggregated_tokens_list,
+            img_h=h_img,
+            img_w=w_img,
+        )
+
+        print(f"Multiscale feature shapes: {[f.shape for f in multiscale_feats]}")
+        print(f"Track token shape: {track_tokens.shape}")
+
+        feat_fused = []
+
+        for i, fusion in enumerate(self.fusion_block):
+            fused = fusion(
+                image_features=multiscale_feats[i],
+                track_tokens=track_tokens,
+            )
+            feat_fused.append(fused)
+
+        mask_logits = self.mask_head(feat_fused)
+
+        print(mask_logits.shape)
+
+        if mask_logits.shape[-2:] != (h_img, w_img):
+            mask_logits = F.interpolate(
+                mask_logits,
+                size=(h_img, w_img),
+                mode="bilinear",
+                align_corners=False,
+            )
+        mask_prob = torch.sigmoid(mask_logits)
+
+        # print(f"Fused feature shape: {feat_fused.shape}, Mask logits shape: {mask_logits.shape}")
+
+        normal = self.normal_head(
+            feats = feat_fused,
+            mask_logits = mask_logits,
+            out_hw = (h_img, w_img),
+        )
+        if normal.shape[-2:] != (h_img, w_img):
+            normal = F.interpolate(
+                normal,
+                size=(h_img, w_img),
+                mode="bilinear",
+                align_corners=False,
+            )
+        normal = F.normalize(normal, dim=1, eps=1e-6)
+
+        mask_logits = mask_logits.view(b, s, 1, h_img, w_img)
+        mask_prob = mask_prob.view(b, s, 1, h_img, w_img)
+        normal = normal.view(b, s, 3, h_img, w_img)
 
         return {
             "mask_logits": mask_logits,
-            "normal": normals,
-            "poses": poses,
-            "ref_pose": ref_pose,
-            "rel_poses": rel_poses,
-            "rel_pose_embed": rel_pose_embeds,
+            "mask_prob": mask_prob,
+            "normal": normal,
+            "track_tokens": track_tokens,
+            "raw_pose_pred": pose_pred,
+            "tracks": tracks,
         }
 
 
 
 
 
-
-
-class DA3SameResDecoder(nn.Module):
-    def __init__(
-        self,
-        token_dim=2048,
-        cam_dim=2048,
-        inner_dim=256,
-        num_scales=4,
-        out_ch=3,
-    ):
-        super().__init__()
-        self.num_scales = num_scales
-
-        self.projectors = nn.ModuleList([
-            TokenMapProjector(token_dim, inner_dim) for _ in range(num_scales)
-        ])
-        self.frame_fusers = nn.ModuleList([
-            CameraWeightedFusion(cam_dim, inner_dim) for _ in range(num_scales)
-        ])
-        self.films = nn.ModuleList([
-            CameraFiLM(inner_dim, inner_dim) for _ in range(num_scales)
-        ])
-        self.refine_per_scale = nn.ModuleList([
-            nn.Sequential(
-                ConvGNAct(inner_dim, inner_dim, 3, 1, 1),
-                ResBlock(inner_dim),
-            )
-            for _ in range(num_scales)
-        ])
-
-        self.scale_fusion = ScaleFusion(num_scales=num_scales, dim=inner_dim)
-        self.head = UpsampleHead(in_dim=inner_dim, mid_dim=128, out_ch=out_ch)
-
-    def _tokens_to_map(self, patch_tokens):
-        b, n, l, c = patch_tokens.shape
-        s = int(math.sqrt(l))
-        if s * s != l:
-            raise ValueError(f"patch token length {l} is not a square number")
-        x = patch_tokens.view(b * n, s, s, c).permute(0, 3, 1, 2).contiguous()
-        return x, b, n, s
-
-    def _process_one_scale(self, feat_tuple, scale_idx, ref_idx=0):
-        patch_tokens, cam_tokens = feat_tuple
-        x, b, n, s = self._tokens_to_map(patch_tokens)
-        x = self.projectors[scale_idx](x)
-        c = x.shape[1]
-        x = x.view(b, n, c, s, s)
-        x, cam_ctx, frame_weights = self.frame_fusers[scale_idx](x, cam_tokens, ref_idx=ref_idx)
-        x = self.films[scale_idx](x, cam_ctx)
-        x = self.refine_per_scale[scale_idx](x)
-        return x, cam_ctx, frame_weights
-
-    def forward(self, feats, out_size=None, ref_idx=0, return_aux=False):
-        if len(feats) < self.num_scales:
-            raise ValueError(f"expected at least {self.num_scales} scales, got {len(feats)}")
-
-        per_scale_feats = []
-        per_scale_cam_ctxs = []
-        per_scale_frame_weights = []
-
-        for i in range(self.num_scales):
-            x, cam_ctx, frame_weights = self._process_one_scale(feats[i], i, ref_idx=ref_idx)
-            per_scale_feats.append(x)
-            per_scale_cam_ctxs.append(cam_ctx)
-            per_scale_frame_weights.append(frame_weights)
-
-        fused, scale_weights = self.scale_fusion(per_scale_feats, per_scale_cam_ctxs)
-        pred = self.head(fused, out_size=out_size)
-
-        if return_aux:
-            return {
-                "pred": pred,
-                "fused_feat": fused,
-                "scale_weights": scale_weights,
-                "frame_weights": per_scale_frame_weights,
-                "per_scale_feats": per_scale_feats,
-            }
-        return pred
-
-class FrozenDA3Encoder(nn.Module):
-    PATCH_SIZE = 14
-
-    def __init__(
-        self,
-        hf_name="depth-anything/da3-large",
-        device="cuda",
-        export_feat_layers=(5, 11, 17, 23),
-        use_camera_tokens=False,
-        ref_view_strategy="saddle_balanced",
-    ):
-        super().__init__()
-
-        full_model = DepthAnything3.from_pretrained(hf_name)
-        net = full_model.model
-
-        self.backbone = net.backbone
-        self.cam_enc = net.cam_enc if use_camera_tokens else None
-
-        del net
-        del full_model
-
-        self.export_feat_layers = list(export_feat_layers)
-        self.use_camera_tokens = use_camera_tokens
-        self.ref_view_strategy = ref_view_strategy
-
-        self.backbone.eval()
-        for p in self.backbone.parameters():
-            p.requires_grad = False
-
-        if self.cam_enc is not None:
-            self.cam_enc.eval()
-            for p in self.cam_enc.parameters():
-                p.requires_grad = False
-
-        self.to(device)
-
-    @torch.no_grad()
-    def forward(
-        self,
-        x,
-        extrinsics=None,
-        intrinsics=None,
-        return_aux=True,
-    ):
-        cam_token = None
-
-        if self.use_camera_tokens:
-            assert extrinsics is not None and intrinsics is not None
-            with torch.autocast(device_type=x.device.type, enabled=False):
-                cam_token = self.cam_enc(extrinsics, intrinsics, x.shape[-2:])
-
-        feats, aux_feats = self.backbone(
-            x,
-            cam_token=cam_token,
-            export_feat_layers=self.export_feat_layers,
-            ref_view_strategy=self.ref_view_strategy,
-        )
-
-        if return_aux:
-            return feats, aux_feats
-        return feats
-
-
-
-
-def tokens_to_spatial_map(feat, H, W, patch_size=14):
-    if feat.dim() == 5:
-        B, N, L, C = feat.shape
-        h = H // patch_size
-        w = W // patch_size
-        feat = feat.reshape(B, N, h, w, C)
-        return feat
-
-    if feat.dim() == 4:
-        B, L, C1, C2 = feat.shape
-        raise ValueError(f"Unexpected feature shape: {feat.shape}")
-
-    if feat.dim() == 3:
-        B, L, C = feat.shape
-        h = H // patch_size
-        w = W // patch_size
-        feat = feat.reshape(B, h, w, C)
-        return feat
-
-    raise ValueError(f"Unsupported feature shape: {feat.shape}")
-
-class NormalEstimationModel(nn.Module):
-    def __init__(self, **kwargs):
-        super().__init__()
-        self.encoder = FrozenDA3Encoder(**kwargs)
-        self.decoder = DA3SameResDecoder(
-            token_dim=2048,
-            cam_dim=2048,
-            inner_dim=256,
-            num_scales=4,
-            out_ch=3,
-        )
-
-    def forward(self, x, extrinsics=None, intrinsics=None):
-        feats, aux_feats = self.encoder(x, extrinsics=extrinsics, intrinsics=intrinsics, return_aux=True)
-        pred = self.decoder(feats, out_size=x.shape[-2:], ref_idx=0, return_aux=False)
-        return pred
-
-
 if __name__ == "__main__":
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    encoder = FrozenDA3Encoder(
-        hf_name="depth-anything/da3-large",
-        device=device,
-        export_feat_layers=(5, 11, 17, 23),
-        use_camera_tokens=False,
-        ref_view_strategy="saddle_balanced",
-    )
-
-    x = torch.randn(2, 2, 3, 336, 336).to(device)
-
-    decoder = DA3SameResDecoder(
-        token_dim=2048,
-        cam_dim=2048,
-        inner_dim=256,
-        num_scales=4,
-        out_ch=3,
+    model = WholeModel(
+        encoder=VGGTVisualEncoderWrapper(
+            vggt=VGGT.from_pretrained("facebook/VGGT-1B"),
+            freeze_encoder=True,
+            unfreeze_camera_head=False,
+            unfreeze_point_head=False,
+            unfreeze_depth_head=False,
+            unfreeze_track_head=False,
+        ),
+        patch_size=14,
+        patch_start_idx=5,
     ).to(device)
 
-    feats, aux_feats = encoder(x)
-    feat = [item for t in feats for item in t]
-    print(f"Extracted features shapes: {[f.shape for f in feat]}")
-    print(f"Auxiliary features shapes: {[f.shape for f in aux_feats]}")
+    model.eval()
 
-    pred = decoder(feats, out_size=x.shape[-2:], ref_idx=0, return_aux=True)
-    print(pred["pred"].shape)   
+    x = torch.randn(1, 5, 3, 336, 336).to(device)
+    gt_camera_pose = torch.tensor([[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ]]).to(device)
 
-    x = torch.randn(2, 2, 3, 336, 336).to(device)
+    outputs = model(x, grid_size=20, use_gt_camera=False)
 
+    print("=== output keys ===")
+    for k in outputs.keys():
+        if torch.is_tensor(outputs[k]):
+            print(k, outputs[k].shape)
+        else:
+            print(k, outputs[k])
 
-    test_model = NormalEstimationModel(
-        hf_name="depth-anything/da3-large",
-        device=device,
-        export_feat_layers=(5, 11, 17, 23),
-        use_camera_tokens=False,
-        ref_view_strategy="saddle_balanced",
-    ).to(device)
-    pred = test_model(x)
-    print(pred.shape)
+    print("\n=== detailed shapes ===")
+    print("mask_logits:", outputs["mask_logits"].shape)
+    print("mask_prob:", outputs["mask_prob"].shape)
+    print("normal:", outputs["normal"].shape)
+    print("raw_pose_pred:", outputs["raw_pose_pred"].shape)
+    print("tracks", outputs["tracks"].shape)
+
 

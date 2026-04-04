@@ -151,6 +151,68 @@ def integrability_loss(pred_normals, valid_mask=None, eps=1e-3, erode_k=1):
         return torch.sum(loss * vm) / (torch.sum(vm) + 1e-6)
     return torch.mean(loss)
 
+def curvature_flow_ranking_loss(pred_normals, tracks, track_vis=None, flow_margin=1.0, curv_margin=0.01):
+    B, S, N, _ = tracks.shape
+    _, _, _, H, W = pred_normals.shape
+
+    ref_normals = pred_normals[:, 0]
+    W_map = _compute_weingarten(ref_normals)
+    
+    W11 = W_map[..., 0, 0]
+    W12 = W_map[..., 0, 1]
+    W21 = W_map[..., 1, 0]
+    W22 = W_map[..., 1, 1]
+    curv_map = torch.sqrt(W11**2 + W12**2 + W21**2 + W22**2 + 1e-6)
+    
+    curv_map = F.pad(curv_map, (1, 1, 1, 1), mode='replicate').unsqueeze(1)
+
+    disp = tracks - tracks[:, 0:1, :, :]
+    flow_mag = torch.norm(disp, dim=-1).mean(dim=1)
+
+    ref_tracks = tracks[:, 0, :, :]
+    grid_x = 2.0 * ref_tracks[..., 0] / max(W - 1, 1) - 1.0
+    grid_y = 2.0 * ref_tracks[..., 1] / max(H - 1, 1) - 1.0
+    grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(1)
+
+    sampled_curv = F.grid_sample(curv_map, grid, mode='bilinear', padding_mode='border', align_corners=True)
+    sampled_curv = sampled_curv.squeeze(1).squeeze(1)
+
+    loss = torch.tensor(0.0, device=pred_normals.device)
+    valid_batches = 0
+
+    if track_vis is not None:
+        mask = (track_vis[:, 0] > 0) & (track_vis.sum(dim=1) > 1) 
+    else:
+        mask = torch.ones((B, N), dtype=torch.bool, device=pred_normals.device)
+
+    for b in range(B):
+        v_mask = mask[b]
+        if v_mask.sum() < 2:
+            continue
+
+        f_val = flow_mag[b, v_mask]
+        c_val = sampled_curv[b, v_mask]
+
+        f_diff = f_val.unsqueeze(1) - f_val.unsqueeze(0)
+        c_diff = c_val.unsqueeze(1) - c_val.unsqueeze(0)
+
+        valid_pairs = torch.abs(f_diff) > flow_margin
+        
+        if valid_pairs.sum() > 0:
+            target_sign = torch.sign(f_diff[valid_pairs])
+            ranking_loss = F.margin_ranking_loss(
+                c_diff[valid_pairs],
+                torch.zeros_like(c_diff[valid_pairs]),
+                target_sign,
+                margin=curv_margin
+            )
+            loss += ranking_loss
+            valid_batches += 1
+
+    if valid_batches > 0:
+        return loss / valid_batches
+    return loss
+
 
 def combined_mirror_geometry_loss(
     pred_normals,
@@ -159,35 +221,58 @@ def combined_mirror_geometry_loss(
     gt_pose,
     pred_mask,
     gt_mask,
+    tracks,
+    track_vis=None,
     w_normal=1.0,
     w_weingarten=0.0,
     w_integrability=0.0,
     w_pose=1.0,
     w_mask=1.0,
+    w_physics=0.5,
     weingarten_eps=1e-3,
     integrability_eps=1e-3,
     mask_erode_k=1,
+    flow_margin=1.0,
 ):
-    ln = normal_cosine_loss(pred_normals, gt_normals, valid_mask=gt_mask)
+    B, S = pred_normals.shape[:2]
+    
+    pred_normals_flat = pred_normals.view(B * S, 3, *pred_normals.shape[-2:])
+    gt_normals_flat = gt_normals.view(B * S, 3, *gt_normals.shape[-2:])
+    pred_mask_flat = pred_mask.view(B * S, 1, *pred_mask.shape[-2:])
+    gt_mask_flat = gt_mask.view(B * S, 1, *gt_mask.shape[-2:])
+
+    ln = normal_cosine_loss(pred_normals_flat, gt_normals_flat, valid_mask=gt_mask_flat)
     lw = weingarten_loss(
-        pred_normals,
-        gt_normals,
-        valid_mask=gt_mask,
-        eps=weingarten_eps,
-        erode_k=mask_erode_k,
+        pred_normals_flat, gt_normals_flat, valid_mask=gt_mask_flat, 
+        eps=weingarten_eps, erode_k=mask_erode_k
     )
     li = integrability_loss(
-        pred_normals,
-        valid_mask=gt_mask,
-        eps=integrability_eps,
-        erode_k=mask_erode_k,
+        pred_normals_flat, valid_mask=gt_mask_flat, 
+        eps=integrability_eps, erode_k=mask_erode_k
     )
-
+    
     l_pose = pose_loss_qt(pred_pose, gt_pose)
-    l_mask = mask_bce_dice_loss(pred_mask, gt_mask)
+    l_mask = mask_bce_dice_loss(pred_mask_flat, gt_mask_flat)
 
+    l_physics = torch.tensor(0.0, device=pred_normals.device)
+    if w_physics > 0:
+        l_physics = curvature_flow_ranking_loss(
+            pred_normals, tracks, track_vis=track_vis, 
+            flow_margin=flow_margin
+        )
 
-
-
-    total = w_normal * ln + w_weingarten * lw + w_integrability * li + w_pose * l_pose + w_mask * l_mask
-    return total, {"normal": ln, "weingarten": lw, "integrability": li, "pose": l_pose, "mask": l_mask}
+    total = (w_normal * ln + 
+             w_weingarten * lw + 
+             w_integrability * li + 
+             w_pose * l_pose + 
+             w_mask * l_mask + 
+             w_physics * l_physics)
+             
+    return total, {
+        "normal": ln, 
+        "weingarten": lw, 
+        "integrability": li, 
+        "pose": l_pose, 
+        "mask": l_mask, 
+        "physics": l_physics
+    }
