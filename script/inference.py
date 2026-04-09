@@ -26,19 +26,24 @@ def normals_to_rgb(n_chw):
 
 def load_ckpt_model(ckpt_path, device):
     ckpt = torch.load(ckpt_path, map_location="cpu")
-    model = MultiTaskMirrorNet(
-        backbone_hf_name="depth-anything/da3-large",
-        device=device,
-        export_feat_layers=(5, 11, 17, 23),
-        use_camera_tokens=False,
-        ref_view_strategy="saddle_balanced",
+    model = WholeModel(
+        encoder=VGGTVisualEncoderWrapper(
+            vggt=VGGT.from_pretrained("facebook/VGGT-1B"),
+            freeze_encoder=True,
+            unfreeze_camera_head=True,
+            unfreeze_point_head=True,
+            unfreeze_depth_head=True,
+            unfreeze_track_head=True,
+        ),
+        patch_size=14,
+        patch_start_idx=5,
     ).to(device)
 
     state = ckpt["model"] if "model" in ckpt else ckpt
     if any(k.startswith("module.") for k in state.keys()):
         state = {k.replace("module.", "", 1): v for k, v in state.items()}
     model.load_state_dict(state, strict=True)
-    model.eval()
+    model.to(device).eval()
     return model
 
 
@@ -56,8 +61,6 @@ def load_all_images_as_sequence(img_paths, target_h, target_w):
     rgb_np_list = []
     for p in img_paths:
         img = Image.open(p).convert("RGB")
-        # rotate 90 degrees if width > height
-        # if img.width > img.height:
         img = img.transpose(Image.ROTATE_270)
         img = img.resize((target_h, target_w), Image.BILINEAR)
         arr = np.asarray(img).astype(np.float32) / 255.0
@@ -122,34 +125,42 @@ def main():
     rgb_frames = rgb_frames.to(device, non_blocking=True)
 
     with torch.no_grad():
-        out = model(rgb_frames)
+        with torch.amp.autocast(device_type="cuda", enabled=(device.type == "cuda")):
+            prediction = model(rgb_frames, grid_size=50, use_gt_camera=False, gt_camera_params=None)
 
-    pred_normal = F.normalize(out["normal"], dim=1)[0].detach().float().cpu().numpy()
-    pred_mask_prob = torch.sigmoid(out["mask_logits"])[0, 0].detach().float().cpu().numpy()
+    pred_normals = prediction["normal"].float()
+    mask_logits = prediction["mask_logits"].float()
 
+    pred_normals = F.normalize(pred_normals, p=2, dim=2)
+    pred_mask_prob = torch.sigmoid(mask_logits)
+
+    S = rgb_frames.shape[1]
     ref_index = args.ref_index
     if ref_index < 0:
-        ref_index = len(rgb_np_list) + ref_index
-    ref_index = max(0, min(ref_index, len(rgb_np_list) - 1))
-    ref_rgb = rgb_np_list[ref_index]
+        ref_index = S + ref_index
+    ref_index = max(0, min(ref_index, S - 1))
 
-    np.save(os.path.join(args.save_dir, "mask_prob.npy"), pred_mask_prob)
-    np.save(os.path.join(args.save_dir, "normal.npy"), pred_normal)
+    ref_rgb = rgb_np_list[ref_index]
+    pred_normal_ref = pred_normals[0, ref_index].detach().cpu().numpy()
+    pred_mask_prob_ref = pred_mask_prob[0, ref_index, 0].detach().cpu().numpy()
+
+    np.save(os.path.join(args.save_dir, "mask_prob.npy"), pred_mask_prob_ref)
+    np.save(os.path.join(args.save_dir, "normal.npy"), pred_normal_ref)
 
     Image.fromarray((np.clip(ref_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)).save(
         os.path.join(args.save_dir, "reference_rgb.png")
     )
-    Image.fromarray((np.clip(pred_mask_prob, 0.0, 1.0) * 255.0).astype(np.uint8)).save(
+    Image.fromarray((np.clip(pred_mask_prob_ref, 0.0, 1.0) * 255.0).astype(np.uint8)).save(
         os.path.join(args.save_dir, "mask_prob.png")
     )
-    Image.fromarray((normals_to_rgb(pred_normal) * 255.0).astype(np.uint8)).save(
+    Image.fromarray((normals_to_rgb(pred_normal_ref) * 255.0).astype(np.uint8)).save(
         os.path.join(args.save_dir, "normal.png")
     )
 
     save_visualization(
         ref_rgb=ref_rgb,
-        mask_prob=pred_mask_prob,
-        normal_chw=pred_normal,
+        mask_prob=pred_mask_prob_ref,
+        normal_chw=pred_normal_ref,
         save_path=os.path.join(args.save_dir, "vis.png"),
     )
 

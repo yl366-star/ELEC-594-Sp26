@@ -26,7 +26,7 @@ class Mirror3DDataset(Dataset):
                 train_dirs = json.load(f)
                 self.scene_dirs = [os.path.join(DIR, d) for d in train_dirs]
             for scene_dir in self.scene_dirs:
-                for i in range(3):
+                for i in range(1):
                 # generate random frame indices
                     num_frame = np.random.randint(min_frames, max_frames+1)
                     frame_indices = sorted(random.sample(range(0, 40), num_frame)) 

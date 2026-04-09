@@ -77,10 +77,17 @@ class WholeModel(nn.Module):
     def _prepare_pose_params(self, pose_params):
         if pose_params is None:
             return None
+        # print(f"Original pose params shape: {pose_params.shape}")
+        if pose_params.shape[-2:] == (4, 4):
+            pose_params = matrix_4x4_to_pose_7d(pose_params)
+            # print(f"Converted 4x4 pose to 7D: new shape {pose_params.shape}")
         if pose_params.size(-1) < 7:
             raise ValueError(f"pose params last dim must be >= 7, got {pose_params.shape}")
         if pose_params.size(-1) > 7:
             pose_params = pose_params[..., :7]
+        
+        if pose_params.dim() == 2:
+            pose_params = pose_params.unsqueeze(0)
         return pose_params
 
     def _relative_pose(self, pose_params):
@@ -148,16 +155,14 @@ class WholeModel(nn.Module):
         else:
             pose_params = self._prepare_pose_params(pose_pred)
 
-        rel_pose = self._relative_pose(pose_params)
-        print(f"Relative pose shape: {rel_pose.shape}")
-
         # pose_feat = self.pose_embed(rel_pose)
+            
 
         track_tokens = self.track_encoder(
             tracks=tracks,
             vis=vis,
             conf=conf,
-            pose_7d = rel_pose,
+            pose_7d = pose_params,
         )
 
         multiscale_feats, patch_hw = self._build_multiscale_feats(
@@ -166,8 +171,8 @@ class WholeModel(nn.Module):
             img_w=w_img,
         )
 
-        print(f"Multiscale feature shapes: {[f.shape for f in multiscale_feats]}")
-        print(f"Track token shape: {track_tokens.shape}")
+        # print(f"Multiscale feature shapes: {[f.shape for f in multiscale_feats]}")
+        # print(f"Track token shape: {track_tokens.shape}")
 
         feat_fused = []
 
@@ -180,7 +185,7 @@ class WholeModel(nn.Module):
 
         mask_logits = self.mask_head(feat_fused)
 
-        print(mask_logits.shape)
+        # print(mask_logits.shape)
 
         if mask_logits.shape[-2:] != (h_img, w_img):
             mask_logits = F.interpolate(
@@ -232,10 +237,10 @@ if __name__ == "__main__":
         encoder=VGGTVisualEncoderWrapper(
             vggt=VGGT.from_pretrained("facebook/VGGT-1B"),
             freeze_encoder=True,
-            unfreeze_camera_head=False,
-            unfreeze_point_head=False,
-            unfreeze_depth_head=False,
-            unfreeze_track_head=False,
+            unfreeze_camera_head=True,
+            unfreeze_point_head=True,
+            unfreeze_depth_head=True,
+            unfreeze_track_head=True,
         ),
         patch_size=14,
         patch_start_idx=5,
@@ -243,14 +248,10 @@ if __name__ == "__main__":
 
     model.eval()
 
-    x = torch.randn(1, 5, 3, 336, 336).to(device)
-    gt_camera_pose = torch.tensor([[
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-    ]]).to(device)
+    x = torch.randn(1, 20, 3, 336, 336).to(device)
+    gt_camera_pose = torch.randn(20, 4, 4).to(device)
 
-    outputs = model(x, grid_size=20, use_gt_camera=False)
+    outputs = model(x, grid_size=50, use_gt_camera=True, gt_camera_params=gt_camera_pose)
 
     print("=== output keys ===")
     for k in outputs.keys():
