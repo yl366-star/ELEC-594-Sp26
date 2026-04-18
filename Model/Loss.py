@@ -1,5 +1,6 @@
 import torch
 import torch.nn.functional as F
+# import pytorch3d.transforms as transforms
 from Model.geometry_utils import matrix_to_quaternion_wxyz
 
 
@@ -40,36 +41,39 @@ def rotation_geodesic_loss(R_pred, R_gt, eps=1e-6):
 
 
 def pose_loss_matrix(pred_pose, gt_pose, rot_w=1.0, trans_w=1.0):
-    pred_q = pred_pose[..., :4]
-    pred_t = pred_pose[..., 4:]
-
-    R_pred = quaternion_to_matrix_wxyz(pred_q)
-    R_gt = gt_pose[..., :3, :3]
-    t_gt = gt_pose[..., :3, 3]
-
-    rot = rotation_geodesic_loss(R_pred, R_gt)
-    trans = F.l1_loss(pred_t, t_gt, reduction="none").sum(dim=-1)
-
-    return rot_w * rot.mean() + trans_w * trans.mean()
-
-
-
-def pose_loss_qt(pred_pose, gt_pose, rot_w=1.0, trans_w=1.0):
+    # pred_pose: [B, N, 9] -> absT(3) + quaR(4) + FoV(2)
+    # gt_pose: [B, N, 4, 4]
     
-    # TODO: shape
-    pred_q = F.normalize(pred_pose[..., :4], dim=-1)
-    pred_t = pred_pose[..., 4:]
-
+    pred_t = pred_pose[..., 0:3]
+    pred_q = F.normalize(pred_pose[..., 3:7], dim=-1)
+    
     gt_R = gt_pose[..., :3, :3]
     gt_t = gt_pose[..., :3, 3]
+    
+    trans_loss = F.l1_loss(pred_t, gt_t, reduction="none").sum(dim=-1)
+    
     gt_q = matrix_to_quaternion_wxyz(gt_R)
-
     qdot = (pred_q * gt_q).sum(dim=-1).abs().clamp(0.0, 1.0)
-    rot = 1.0 - qdot
+    rot_loss = 1.0 - qdot
 
-    trans = F.l1_loss(pred_t, gt_t, reduction="none").sum(dim=-1)
+    return rot_w * rot_loss.mean() + trans_w * trans_loss.mean()
 
-    return rot_w * rot.mean() + trans_w * trans.mean()
+
+
+# def pose_loss_6d(pred_pose, gt_pose, rot_w=1.0, trans_w=1.0):
+#     pred_rot6d = pred_pose[..., :6] # shape: [B, N, 6]
+#     pred_t = pred_pose[..., 6:9]    # shape: [B, N, 3]
+
+#     gt_R = gt_pose[..., :3, :3]     # shape: [B, N, 3, 3]
+#     gt_t = gt_pose[..., :3, 3]      # shape: [B, N, 3]
+
+#     pred_R = transforms.rotation_6d_to_matrix(pred_rot6d)
+
+#     rot_loss = F.l1_loss(pred_R, gt_R, reduction="none").mean(dim=(-1, -2))
+
+#     trans_loss = F.l1_loss(pred_t, gt_t, reduction="none").sum(dim=-1)
+
+#     return rot_w * rot_loss.mean() + trans_w * trans_loss.mean()
 
 def normal_cosine_loss(pred_normals, gt_normals, valid_mask=None):
     pred = _normalize_normals(pred_normals)
@@ -77,7 +81,7 @@ def normal_cosine_loss(pred_normals, gt_normals, valid_mask=None):
 
     cos = torch.sum(pred * gt, dim=1, keepdim=True)
     cos = torch.clamp(cos, -1.0, 1.0)
-    loss = (1 - cos) + 0.1 * (1 - cos**2)
+    loss = (1 - cos) 
 
     if valid_mask is not None:
         vm = valid_mask.float()
@@ -154,128 +158,320 @@ def integrability_loss(pred_normals, valid_mask=None, eps=1e-3, erode_k=1):
         return torch.sum(loss * vm) / (torch.sum(vm) + 1e-6)
     return torch.mean(loss)
 
-def curvature_flow_ranking_loss(pred_normals, tracks, track_vis=None, flow_margin=1.0, curv_margin=0.01):
+# def curvature_flow_ranking_loss(pred_normals, tracks, track_vis=None, flow_margin=1.0, curv_margin=0.01):
+#     B, S, N, _ = tracks.shape
+#     _, _, _, H, W = pred_normals.shape
+
+#     ref_normals = pred_normals[:, 0]
+#     W_map = _compute_weingarten(ref_normals)
+    
+#     W11 = W_map[..., 0, 0]
+#     W12 = W_map[..., 0, 1]
+#     W21 = W_map[..., 1, 0]
+#     W22 = W_map[..., 1, 1]
+#     curv_map = torch.sqrt(W11**2 + W12**2 + W21**2 + W22**2 + 1e-6)
+    
+#     curv_map = F.pad(curv_map, (1, 1, 1, 1), mode='replicate').unsqueeze(1)
+
+#     disp = tracks - tracks[:, 0:1, :, :]
+#     flow_mag = torch.norm(disp, dim=-1).mean(dim=1)
+
+#     ref_tracks = tracks[:, 0, :, :]
+#     grid_x = 2.0 * ref_tracks[..., 0] / max(W - 1, 1) - 1.0
+#     grid_y = 2.0 * ref_tracks[..., 1] / max(H - 1, 1) - 1.0
+#     grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(1)
+
+#     sampled_curv = F.grid_sample(curv_map, grid, mode='bilinear', padding_mode='border', align_corners=True)
+#     sampled_curv = sampled_curv.squeeze(1).squeeze(1)
+
+#     loss = torch.tensor(0.0, device=pred_normals.device)
+#     valid_batches = 0
+
+#     if track_vis is not None:
+#         mask = (track_vis[:, 0] > 0) & (track_vis.sum(dim=1) > 1) 
+#     else:
+#         mask = torch.ones((B, N), dtype=torch.bool, device=pred_normals.device)
+
+#     for b in range(B):
+#         v_mask = mask[b]
+#         if v_mask.sum() < 2:
+#             continue
+
+#         f_val = flow_mag[b, v_mask]
+#         c_val = sampled_curv[b, v_mask]
+
+#         f_diff = f_val.unsqueeze(1) - f_val.unsqueeze(0)
+#         c_diff = c_val.unsqueeze(1) - c_val.unsqueeze(0)
+
+#         valid_pairs = torch.abs(f_diff) > flow_margin
+        
+#         if valid_pairs.sum() > 0:
+#             target_sign = torch.sign(f_diff[valid_pairs])
+#             ranking_loss = F.margin_ranking_loss(
+#                 c_diff[valid_pairs],
+#                 torch.zeros_like(c_diff[valid_pairs]),
+#                 target_sign,
+#                 margin=curv_margin
+#             )
+#             loss += ranking_loss
+#             valid_batches += 1
+
+#     if valid_batches > 0:
+#         return loss / valid_batches
+#     return loss
+
+# def flow_divergence_sign_loss(pred_normals, tracks, track_vis=None, neighborhood=50.0, flow_margin=0.5, curv_margin=0.01):
+#     B, S, N, _ = tracks.shape
+#     _, _, _, H, W = pred_normals.shape
+
+#     ref_normals = pred_normals[:, 0]
+#     W_map = _compute_weingarten(ref_normals)
+
+#     trace = W_map[..., 0, 0] + W_map[..., 1, 1]
+#     trace = F.pad(trace, (1, 1, 1, 1), mode='replicate').unsqueeze(1)
+
+#     ref_tracks = tracks[:, 0, :, :]
+#     grid_x = 2.0 * ref_tracks[..., 0] / max(W - 1, 1) - 1.0
+#     grid_y = 2.0 * ref_tracks[..., 1] / max(H - 1, 1) - 1.0
+#     grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(1)
+
+#     sampled_trace = F.grid_sample(trace, grid, mode='bilinear', padding_mode='border', align_corners=True)
+#     sampled_trace = sampled_trace.squeeze(1).squeeze(1)
+
+#     loss = torch.tensor(0.0, device=pred_normals.device)
+#     valid_batches = 0
+
+#     if track_vis is not None:
+#         mask = (track_vis[:, 0] > 0) & (track_vis.sum(dim=1) > 1)
+#     else:
+#         mask = torch.ones((B, N), dtype=torch.bool, device=pred_normals.device)
+
+#     for b in range(B):
+#         v_mask = mask[b]
+#         if v_mask.sum() < 2:
+#             continue
+
+#         pts = tracks[b, :, v_mask, :]
+#         c_val = sampled_trace[b, v_mask]
+
+#         d0 = torch.cdist(pts[0], pts[0])
+#         d_t_sum = torch.zeros_like(d0)
+#         for t in range(1, S):
+#             d_t_sum += torch.cdist(pts[t], pts[t])
+#         d_t_mean = d_t_sum / max(S - 1, 1)
+
+#         delta_d = d_t_mean - d0
+#         c_pair = c_val.unsqueeze(1) + c_val.unsqueeze(0)
+
+#         valid_pairs = (d0 > 0.1) & (d0 < neighborhood) & (torch.abs(delta_d) > flow_margin)
+
+#         if valid_pairs.sum() > 0:
+#             target_sign = torch.sign(delta_d[valid_pairs])
+#             div_loss = F.margin_ranking_loss(
+#                 c_pair[valid_pairs],
+#                 torch.zeros_like(c_pair[valid_pairs]),
+#                 target_sign,
+#                 margin=curv_margin
+#             )
+#             loss += div_loss
+#             valid_batches += 1
+
+#     if valid_batches > 0:
+#         return loss / valid_batches
+#     return loss
+
+
+
+def curvature_flow_ranking_loss(
+    pred_normals,
+    tracks,
+    mirror_mask,
+    track_vis=None,
+    flow_margin=1.0,
+    curv_margin=0.01,
+    neighborhood=50.0,
+):
     B, S, N, _ = tracks.shape
     _, _, _, H, W = pred_normals.shape
 
-    ref_normals = pred_normals[:, 0]
-    W_map = _compute_weingarten(ref_normals)
-    
-    W11 = W_map[..., 0, 0]
-    W12 = W_map[..., 0, 1]
-    W21 = W_map[..., 1, 0]
-    W22 = W_map[..., 1, 1]
-    curv_map = torch.sqrt(W11**2 + W12**2 + W21**2 + W22**2 + 1e-6)
-    
-    curv_map = F.pad(curv_map, (1, 1, 1, 1), mode='replicate').unsqueeze(1)
-
-    disp = tracks - tracks[:, 0:1, :, :]
+    disp = tracks - tracks[:, 0:1]
     flow_mag = torch.norm(disp, dim=-1).mean(dim=1)
 
-    ref_tracks = tracks[:, 0, :, :]
-    grid_x = 2.0 * ref_tracks[..., 0] / max(W - 1, 1) - 1.0
-    grid_y = 2.0 * ref_tracks[..., 1] / max(H - 1, 1) - 1.0
-    grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(1)
+    if mirror_mask.dim() == 5:
+        masks = mirror_mask
+    elif mirror_mask.dim() == 4:
+        masks = mirror_mask.unsqueeze(1).expand(-1, S, -1, -1, -1)
+    else:
+        raise ValueError(f"mirror_mask must have 4 or 5 dims, got {mirror_mask.shape}")
+    if masks.shape[2] != 1:
+        masks = masks[:, :, :1]
 
-    sampled_curv = F.grid_sample(curv_map, grid, mode='bilinear', padding_mode='border', align_corners=True)
-    sampled_curv = sampled_curv.squeeze(1).squeeze(1)
-
-    loss = torch.tensor(0.0, device=pred_normals.device)
-    valid_batches = 0
+    loss = pred_normals.new_tensor(0.0)
+    total_pairs = 0
 
     if track_vis is not None:
-        mask = (track_vis[:, 0] > 0) & (track_vis.sum(dim=1) > 1) 
+        valid_track_global = track_vis.sum(dim=1) > 1
     else:
-        mask = torch.ones((B, N), dtype=torch.bool, device=pred_normals.device)
+        valid_track_global = torch.ones((B, N), dtype=torch.bool, device=pred_normals.device)
 
-    for b in range(B):
-        v_mask = mask[b]
-        if v_mask.sum() < 2:
-            continue
+    for s in range(S):
+        normals_s = pred_normals[:, s]
+        W_map = _compute_weingarten(normals_s)
 
-        f_val = flow_mag[b, v_mask]
-        c_val = sampled_curv[b, v_mask]
+        W11 = W_map[..., 0, 0]
+        W12 = W_map[..., 0, 1]
+        W21 = W_map[..., 1, 0]
+        W22 = W_map[..., 1, 1]
+        curv_map = torch.sqrt(W11**2 + W12**2 + W21**2 + W22**2 + 1e-6).unsqueeze(1)
 
-        f_diff = f_val.unsqueeze(1) - f_val.unsqueeze(0)
-        c_diff = c_val.unsqueeze(1) - c_val.unsqueeze(0)
+        tracks_s = tracks[:, s]
+        grid_x = 2.0 * tracks_s[..., 0] / max(W - 1, 1) - 1.0
+        grid_y = 2.0 * tracks_s[..., 1] / max(H - 1, 1) - 1.0
+        grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(1)
 
-        valid_pairs = torch.abs(f_diff) > flow_margin
-        
-        if valid_pairs.sum() > 0:
-            target_sign = torch.sign(f_diff[valid_pairs])
-            ranking_loss = F.margin_ranking_loss(
-                c_diff[valid_pairs],
-                torch.zeros_like(c_diff[valid_pairs]),
-                target_sign,
-                margin=curv_margin
-            )
-            loss += ranking_loss
-            valid_batches += 1
+        sampled_curv = F.grid_sample(
+            curv_map, grid, mode="bilinear", padding_mode="border", align_corners=True
+        ).squeeze(1).squeeze(1)
 
-    if valid_batches > 0:
-        return loss / valid_batches
+        sampled_mask = F.grid_sample(
+            masks[:, s].float(), grid, mode="bilinear", padding_mode="zeros", align_corners=True
+        ).squeeze(1).squeeze(1) > 0.5
+
+        if track_vis is not None:
+            valid_track = valid_track_global & (track_vis[:, s] > 0) & sampled_mask
+        else:
+            valid_track = valid_track_global & sampled_mask
+
+        for b in range(B):
+            v_mask = valid_track[b]
+            if v_mask.sum() < 2:
+                continue
+
+            pts = tracks_s[b, v_mask]
+            f_val = flow_mag[b, v_mask]
+            c_val = sampled_curv[b, v_mask]
+
+            dmat = torch.cdist(pts, pts)
+            f_diff = f_val.unsqueeze(1) - f_val.unsqueeze(0)
+            c_diff = c_val.unsqueeze(1) - c_val.unsqueeze(0)
+
+            pair_mask = (dmat > 1e-6) & (dmat < neighborhood) & (torch.abs(f_diff) > flow_margin)
+            pair_mask = torch.triu(pair_mask, diagonal=1)
+
+            if pair_mask.any():
+                target_sign = torch.sign(f_diff[pair_mask])
+                pair_loss = F.margin_ranking_loss(
+                    c_diff[pair_mask],
+                    torch.zeros_like(c_diff[pair_mask]),
+                    target_sign,
+                    margin=curv_margin,
+                    reduction="sum",
+                )
+                loss = loss + pair_loss
+                total_pairs += int(pair_mask.sum().item())
+
+    if total_pairs > 0:
+        return loss / total_pairs
     return loss
 
-def flow_divergence_sign_loss(pred_normals, tracks, track_vis=None, neighborhood=50.0, flow_margin=0.5, curv_margin=0.01):
+
+def flow_divergence_sign_loss(
+    pred_normals,
+    tracks,
+    mirror_mask,
+    track_vis=None,
+    neighborhood=50.0,
+    flow_margin=0.5,
+    curv_margin=0.01,
+):
     B, S, N, _ = tracks.shape
     _, _, _, H, W = pred_normals.shape
 
-    ref_normals = pred_normals[:, 0]
-    W_map = _compute_weingarten(ref_normals)
+    if mirror_mask.dim() == 5:
+        masks = mirror_mask
+    elif mirror_mask.dim() == 4:
+        masks = mirror_mask.unsqueeze(1).expand(-1, S, -1, -1, -1)
+    else:
+        raise ValueError(f"mirror_mask must have 4 or 5 dims, got {mirror_mask.shape}")
+    if masks.shape[2] != 1:
+        masks = masks[:, :, :1]
 
-    trace = W_map[..., 0, 0] + W_map[..., 1, 1]
-    trace = F.pad(trace, (1, 1, 1, 1), mode='replicate').unsqueeze(1)
-
-    ref_tracks = tracks[:, 0, :, :]
-    grid_x = 2.0 * ref_tracks[..., 0] / max(W - 1, 1) - 1.0
-    grid_y = 2.0 * ref_tracks[..., 1] / max(H - 1, 1) - 1.0
-    grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(1)
-
-    sampled_trace = F.grid_sample(trace, grid, mode='bilinear', padding_mode='border', align_corners=True)
-    sampled_trace = sampled_trace.squeeze(1).squeeze(1)
-
-    loss = torch.tensor(0.0, device=pred_normals.device)
-    valid_batches = 0
+    loss = pred_normals.new_tensor(0.0)
+    total_pairs = 0
 
     if track_vis is not None:
-        mask = (track_vis[:, 0] > 0) & (track_vis.sum(dim=1) > 1)
+        valid_track_global = track_vis.sum(dim=1) > 1
     else:
-        mask = torch.ones((B, N), dtype=torch.bool, device=pred_normals.device)
+        valid_track_global = torch.ones((B, N), dtype=torch.bool, device=pred_normals.device)
 
-    for b in range(B):
-        v_mask = mask[b]
-        if v_mask.sum() < 2:
-            continue
+    for s in range(S):
+        normals_s = pred_normals[:, s]
+        W_map = _compute_weingarten(normals_s)
+        trace_map = (W_map[..., 0, 0] + W_map[..., 1, 1]).unsqueeze(1)
 
-        pts = tracks[b, :, v_mask, :]
-        c_val = sampled_trace[b, v_mask]
+        tracks_s = tracks[:, s]
+        grid_x = 2.0 * tracks_s[..., 0] / max(W - 1, 1) - 1.0
+        grid_y = 2.0 * tracks_s[..., 1] / max(H - 1, 1) - 1.0
+        grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(1)
 
-        d0 = torch.cdist(pts[0], pts[0])
-        d_t_sum = torch.zeros_like(d0)
-        for t in range(1, S):
-            d_t_sum += torch.cdist(pts[t], pts[t])
-        d_t_mean = d_t_sum / max(S - 1, 1)
+        sampled_trace = F.grid_sample(
+            trace_map, grid, mode="bilinear", padding_mode="border", align_corners=True
+        ).squeeze(1).squeeze(1)
 
-        delta_d = d_t_mean - d0
-        c_pair = c_val.unsqueeze(1) + c_val.unsqueeze(0)
+        sampled_mask = F.grid_sample(
+            masks[:, s].float(), grid, mode="bilinear", padding_mode="zeros", align_corners=True
+        ).squeeze(1).squeeze(1) > 0.5
 
-        valid_pairs = (d0 > 0.1) & (d0 < neighborhood) & (torch.abs(delta_d) > flow_margin)
+        if track_vis is not None:
+            valid_track = valid_track_global & (track_vis[:, s] > 0) & sampled_mask
+        else:
+            valid_track = valid_track_global & sampled_mask
 
-        if valid_pairs.sum() > 0:
-            target_sign = torch.sign(delta_d[valid_pairs])
-            div_loss = F.margin_ranking_loss(
-                c_pair[valid_pairs],
-                torch.zeros_like(c_pair[valid_pairs]),
-                target_sign,
-                margin=curv_margin
-            )
-            loss += div_loss
-            valid_batches += 1
+        for b in range(B):
+            v_mask = valid_track[b]
+            if v_mask.sum() < 3:
+                continue
 
-    if valid_batches > 0:
-        return loss / valid_batches
+            pts_all = tracks[b, :, v_mask, :]
+            pts_s = tracks_s[b, v_mask]
+            c_val = sampled_trace[b, v_mask]
+
+            d0 = torch.cdist(pts_s, pts_s)
+
+            local_delta = torch.zeros_like(d0)
+            local_count = 0
+            if s > 0:
+                d_prev = torch.cdist(pts_all[s - 1], pts_all[s - 1])
+                local_delta = local_delta + (d0 - d_prev)
+                local_count += 1
+            if s < S - 1:
+                d_next = torch.cdist(pts_all[s + 1], pts_all[s + 1])
+                local_delta = local_delta + (d_next - d0)
+                local_count += 1
+            if local_count == 0:
+                continue
+            delta_d = local_delta / local_count
+
+            c_pair = 0.5 * (c_val.unsqueeze(1) + c_val.unsqueeze(0))
+
+            pair_mask = (d0 > 1e-6) & (d0 < neighborhood) & (torch.abs(delta_d) > flow_margin)
+            pair_mask = torch.triu(pair_mask, diagonal=1)
+
+            if pair_mask.any():
+                target_sign = torch.sign(delta_d[pair_mask])
+                pair_loss = F.margin_ranking_loss(
+                    c_pair[pair_mask],
+                    torch.zeros_like(c_pair[pair_mask]),
+                    target_sign,
+                    margin=curv_margin,
+                    reduction="sum",
+                )
+                loss = loss + pair_loss
+                total_pairs += int(pair_mask.sum().item())
+
+    if total_pairs > 0:
+        return loss / total_pairs
     return loss
-
 
 def combined_mirror_geometry_loss(
     pred_normals,
@@ -326,7 +522,7 @@ def combined_mirror_geometry_loss(
         li = torch.tensor(0.0, device=pred_normals.device)
     
     if w_pose > 0:
-        l_pose = pose_loss_qt(pred_pose, gt_pose)
+        l_pose = pose_loss_matrix(pred_pose, gt_pose)
     else:
         l_pose = torch.tensor(0.0, device=pred_normals.device)
     
@@ -338,14 +534,14 @@ def combined_mirror_geometry_loss(
     l_physics = torch.tensor(0.0, device=pred_normals.device)
     if w_physics > 0:
         l_physics = curvature_flow_ranking_loss(
-            pred_normals, tracks, track_vis=track_vis, 
+            pred_normals, tracks, track_vis=track_vis, mirror_mask=gt_mask,
             flow_margin=flow_margin
         )
 
     l_divergence = torch.tensor(0.0, device=pred_normals.device)
     if w_divergence > 0:
         l_divergence = flow_divergence_sign_loss(
-            pred_normals, tracks, track_vis=track_vis,
+            pred_normals, tracks, track_vis=track_vis, mirror_mask=gt_mask,
             neighborhood=div_neighborhood, flow_margin=div_flow_margin
         )
 
@@ -366,3 +562,4 @@ def combined_mirror_geometry_loss(
         "physics": l_physics,
         "divergence": l_divergence
     }
+

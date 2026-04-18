@@ -219,6 +219,8 @@ class Aggregator(nn.Module):
         pos = None
         if self.rope is not None:
             pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
+            if pos is not None:
+                pos = pos.to(images.device)
 
         if self.patch_start_idx > 0:
             # do not use position embedding for special tokens (camera and register tokens)

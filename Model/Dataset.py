@@ -1,208 +1,301 @@
 import os
+import json
 import glob
 import h5py
 import numpy as np
 import torch
 from torch.utils.data import Dataset
-from PIL import Image
-import torchvision.transforms as transforms
 import torch.nn.functional as F
 import random
+
+import torchvision.transforms as T
+
+import os
 import json
-import cv2
-# from depth_anything_3.utils.geometry import affine_inverse
-# from depth_anything_3.utils.io.input_processor import InputProcessor
+import glob
+import h5py
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+import torch.nn.functional as F
+import random
+import torchvision.transforms as T
 
 
-class Mirror3DDataset(Dataset):
-    def __init__(self, DIR, target_size=(336, 336), is_train=True, min_frames=2, max_frames=10):
-        super().__init__()
-        self.scene_dirs = DIR
-        self.target_size = target_size
-        self.is_train = is_train
-        self.datas = []
-        if self.is_train:
-            with open(os.path.join(DIR, 'train.json'), 'r') as f:
-                train_dirs = json.load(f)
-                self.scene_dirs = [os.path.join(DIR, d) for d in train_dirs]
-            for scene_dir in self.scene_dirs:
-                for i in range(1):
-                # generate random frame indices
-                    num_frame = np.random.randint(min_frames, max_frames+1)
-                    frame_indices = sorted(random.sample(range(0, 40), num_frame)) 
-                    self.datas.append((scene_dir, frame_indices))
-            # shuffle the data
-            random.shuffle(self.datas)
-            
-        else:
-            with open(os.path.join(DIR, 'test.json'), 'r') as f:
-                test_dirs = json.load(f)
-                self.scene_dirs = [os.path.join(DIR, d) for d in test_dirs]
-            
-            for scene_dir in self.scene_dirs:
-                # use all frames for testing
-                frame_indices = list(range(15, 25))
-                self.datas.append((scene_dir, frame_indices))
-        
-        
+
+from torch.utils.data import Sampler, DataLoader
+
+
+class TupleSafeSubset(Dataset):
+    def __init__(self, dataset, indices):
+        self.dataset = dataset
+        self.indices = indices
 
     def __len__(self):
-        return len(self.datas)
+        return len(self.indices)
 
-    def _so3_log(self, R, eps=1e-8):
-        tr = np.trace(R)
-        cos_theta = (tr - 1.0) * 0.5
-        cos_theta = np.clip(cos_theta, -1.0, 1.0)
-        theta = np.arccos(cos_theta)
-
-        if theta < 1e-5:
-            return 0.5 * np.array([
-                R[2,1]-R[1,2],
-                R[0,2]-R[2,0],
-                R[1,0]-R[0,1]
-            ], dtype=np.float64)
-
-        s = np.sin(theta)
-        if abs(s) < eps:
-            s = eps
-
-        w_hat = (theta/(2.0*s)) * (R - R.T)
-        return np.array([w_hat[2,1], w_hat[0,2], w_hat[1,0]], dtype=np.float64)
-
-    def _relative_se3(self, T0, T1):
-        T0 = np.asarray(T0, dtype=np.float64)
-        T1 = np.asarray(T1, dtype=np.float64)
-        T_01 = np.linalg.inv(T0) @ T1
-        R = T_01[:3,:3]
-        t = T_01[:3,3]
-        w = self._so3_log(R)
-        return torch.from_numpy(np.concatenate([w,t], axis=0).astype(np.float32))
-
-    def _resize(self, tensor, mode="bilinear", is_flow=False):
-        if tensor.ndim < 2:
-            raise ValueError(f"tensor.ndim must be >= 2, got {tensor.ndim}")
-
-        orig_h, orig_w = tensor.shape[-2:]
-        tgt_h, tgt_w = self.target_size
-
-        if (orig_h, orig_w) == (tgt_h, tgt_w):
-            return tensor
-
-        if tensor.ndim == 2:
-            x = tensor[None, None, ...]
-            num_channels = 1
-            prefix_shape = ()
+    def __getitem__(self, idx_info):
+        if isinstance(idx_info, tuple):
+            idx, target_num_frames = idx_info
+            real_idx = self.indices[idx]
+            return self.dataset[(real_idx, target_num_frames)]
         else:
-            num_channels = tensor.shape[-3]
-            prefix_shape = tensor.shape[:-3]
-            x = tensor.reshape(-1, num_channels, orig_h, orig_w)
+            real_idx = self.indices[idx_info]
+            return self.dataset[real_idx]
 
-        if mode == "nearest":
-            x = F.interpolate(x, size=self.target_size, mode="nearest")
+class DynamicFrameBatchSampler(Sampler):
+    def __init__(self, dataset_len, batch_size, min_frames, max_frames, shuffle=True, drop_last=False, seed=42):
+        self.dataset_len = dataset_len
+        self.batch_size = batch_size
+        self.min_frames = min_frames
+        self.max_frames = max_frames
+        self.shuffle = shuffle
+        self.drop_last = drop_last
+        self.epoch = 0
+        self.seed = seed
+        self.rng = random.Random()
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+        self.rng.seed(self.epoch)
+
+    def __iter__(self):
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch)
+
+        if self.shuffle:
+            indices = torch.randperm(self.dataset_len).tolist()
         else:
-            x = F.interpolate(x, size=self.target_size, mode="bilinear", align_corners=False)
+            indices = list(range(self.dataset_len))
 
-        if is_flow:
-            if num_channels < 2:
-                raise ValueError("flow tensor must have at least 2 channels")
-            x[:, 0] *= tgt_w / orig_w
-            x[:, 1] *= tgt_h / orig_h
+        batch = []
+        for idx in indices:
+            batch.append(idx)
+            if len(batch) == self.batch_size:
+                current_num_frames = self.rng.randint(self.min_frames, self.max_frames)
+                yield [(i, current_num_frames) for i in batch]
+                batch = []
 
-        if tensor.ndim == 2:
-            return x[0, 0]
+        if len(batch) > 0 and not self.drop_last:
+            current_num_frames = self.rng.randint(self.min_frames, self.max_frames)
+            yield [(i, current_num_frames) for i in batch]
 
-        return x.reshape(*prefix_shape, num_channels, tgt_h, tgt_w)
-    def _parse_cam2world(self, cam_states):
-        if isinstance(cam_states, np.ndarray):
-            cam_states = cam_states.item()
+    def __len__(self):
+        if self.drop_last:
+            return self.dataset_len // self.batch_size
+        else:
+            return (self.dataset_len + self.batch_size - 1) // self.batch_size
 
-        if isinstance(cam_states, bytes):
-            cam_states = cam_states.decode("utf-8")
+class Mirror3DDataset(Dataset):
+    def __init__(self, processed_dir, target_size=(336, 336), is_train=True, min_frames=2, max_frames=2):
+        super().__init__()
+        self.processed_dir = processed_dir
+        self.target_size = target_size
+        self.is_train = is_train
+        self.min_frames = min_frames
+        self.max_frames = max_frames
+        self.normalize = T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 
-        if isinstance(cam_states, str):
-            cam_states = json.loads(cam_states)
 
-        return np.array(cam_states["cam2world"], dtype=np.float32)
+        json_file = "train.json" if is_train else "test.json"
+        with open(os.path.join(processed_dir, json_file), "r") as f:
+            self.object_names = set(json.load(f))
+
+        all_files = glob.glob(os.path.join(processed_dir, "*_packed.hdf5"))
+        self.file_map = []
+        for path in all_files:
+            scene_id = os.path.basename(path).replace("_packed.hdf5", "")
+            parts = scene_id.split("_")
+            if len(parts) < 2:
+                continue
+            obj_name = "_".join(parts[1:])
+            if obj_name not in self.object_names:
+                continue
+            self.file_map.append((obj_name, path))
+
+        self.fixed_num_frames = min_frames if min_frames == max_frames else None
+
+    def __len__(self):
+        return len(self.file_map)
+
+    def _clean_normal(self, normal_np):
+        normal = torch.from_numpy(normal_np.astype(np.float32)).permute(2, 0, 1)
+        normal = torch.nan_to_num(normal, nan=0.0, posinf=0.0, neginf=0.0)
+        norm = torch.linalg.norm(normal, dim=0, keepdim=True)
+        valid = norm > 1e-6
+        normal = torch.where(valid, normal / norm.clamp_min(1e-6), torch.zeros_like(normal))
+        normal = torch.nan_to_num(normal, nan=0.0, posinf=0.0, neginf=0.0)
+        return normal
+    
+    def _sample_keys(self, valid_keys, target_num_frames=None, frame_stride=4):
+        n = len(valid_keys)
+        print(f"Sampling keys: total={n}, target_num_frames={target_num_frames}, frame_stride={frame_stride}")
+        # return random.sample(valid_keys, min(n, target_num_frames if target_num_frames is not None else self.max_frames))
+        if target_num_frames is not None:
+            num_frame = target_num_frames
+        elif self.fixed_num_frames is not None:
+            num_frame = self.fixed_num_frames
+        else:
+            actual_min = min(self.min_frames, n)
+            actual_max = min(self.max_frames, n)
+            num_frame = random.randint(actual_min, actual_max)
+
+        max_start = n - 1 - (num_frame - 1) * frame_stride
+        if max_start < 0:
+            frame_stride = max(1, (n - 1) // max(1, num_frame - 1))
+            max_start = n - 1 - (num_frame - 1) * frame_stride
+
+        if self.is_train:
+            start_idx = random.randint(0, max(0, max_start))
+        else:
+            start_idx = max(0, max_start // 2)
+
+        print(f"sampled keys: num_frame={num_frame}, frame_stride={frame_stride}, start_idx={start_idx}, max_start={max_start}")
+
+        sampled = [valid_keys[start_idx + i * frame_stride] for i in range(num_frame)]
+    
+        
+        return sampled
+
+    def _resize_rgb(self, x):
+        if x.shape[-2:] == self.target_size:
+            return x
+        return F.interpolate(x.unsqueeze(0), size=self.target_size, mode="bilinear", align_corners=False).squeeze(0)
+
+    def _resize_mask(self, x):
+        if x.shape[-2:] == self.target_size:
+            return x
+        return F.interpolate(x.unsqueeze(0).unsqueeze(0), size=self.target_size, mode="nearest").squeeze(0).squeeze(0)
+
+    def _resize_normal(self, x):
+        if x.shape[-2:] != self.target_size:
+            x = F.interpolate(x.unsqueeze(0), size=self.target_size, mode="bilinear", align_corners=False).squeeze(0)
+        norm = torch.linalg.norm(x, dim=0, keepdim=True)
+        valid = norm > 1e-6
+        x = torch.where(valid, x / norm.clamp_min(1e-6), torch.zeros_like(x))
+        x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+        return x
 
     def __getitem__(self, idx):
-        scene_dir = self.datas[idx][0]
-        # files = sorted(
-        #     glob.glob(os.path.join(scene_dir, "*.npz")),
-        #     key=lambda x: int(os.path.basename(x).split(".")[0])
-        # )
+        if isinstance(idx, tuple):
+            idx, target_num_frames = idx
+        else:
+            target_num_frames = None
+        obj_name, h5_path = self.file_map[idx]
+        rgb_list, mask_list, normal_list, pose_list = [], [], [], []
 
-        # if len(files) < 2:
-        #     raise IndexError("Need at least 2 frames per scene")
+        with h5py.File(h5_path, "r") as f:
+            frame_keys = sorted(
+                [k for k in f.keys() if k.startswith("frame_")],
+                key=lambda x: int(x.split("_")[1])
+            )
 
+            valid_keys = [k for k in frame_keys if not int(k.split("_")[1]) == 35]
+            if not valid_keys:
+                valid_keys = frame_keys
 
-        # start_idx = random.randint(0, len(files)-self.num_frames - 1)
+            sampled_keys = self._sample_keys(valid_keys, target_num_frames=target_num_frames)
 
-        files = sorted(
-            glob.glob(os.path.join(scene_dir, "*.npz")),
-            key=lambda x: int(os.path.basename(x).split(".")[0])
-        )
+            for f_key in sampled_keys:
+                grp = f[f_key]
 
-        
-        def load_rgb(data):
-            img = cv2.imdecode(data["colors"], cv2.IMREAD_COLOR)
-            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            img = cv2.resize(img, (self.target_size[1], self.target_size[0]))
-            return torch.from_numpy(img).permute(2,0,1).float()/255.0
+                rgb = torch.from_numpy(grp["colors"][:]).permute(2, 0, 1).float() / 255.0
+                mask = torch.from_numpy(grp["mask"][:]).float()
+                normal = self._clean_normal(grp["normals"][:])
 
-        data = []
-        # print(f"Loading scene {scene_dir} with frames {self.datas[idx][1]}")
-        for idx in self.datas[idx][1]:
-            file = files[idx]
-            data.append(np.load(file))
+                pose = torch.from_numpy(grp["cam2world"][:].astype(np.float32))
 
-        I = [load_rgb(d).unsqueeze(0) for d in data]
+                rgb = self._resize_rgb(rgb)
+                mask = self._resize_mask(mask)
+                normal = self._resize_normal(normal)
 
-        rgb_frames = torch.cat(I, dim=0)
+                rgb = self.normalize(rgb)
 
-        # Mask (id == 10)
-        seg = [torch.from_numpy(d["instance_segmaps"].astype(np.int64)).unsqueeze(0) for d in data]
-        seg = torch.cat(seg, dim=0)  # (num_frames,H,W)
-        mask = (seg == 10).float()  # (num_frames,H,W)
-        mask = self._resize(mask, mode="nearest")
+                rgb_list.append(rgb)
+                mask_list.append(mask)
+                normal_list.append(normal)
+                pose_list.append(pose)
 
-        # Normal GT (current frame)
-        normal = [torch.from_numpy(d["normals"].astype(np.float32)).unsqueeze(0) for d in data]
-        normal = torch.cat(normal, dim=0)  # (num_frames,H,W,3)
-        # print(normal.shape)         
-        normal = normal.permute(0, 3, 1, 2)        # (num_frames, 3, H, W)
-        normal = self._resize(normal, mode="bilinear")
-        normal = F.normalize(normal, p=2, dim=1)
-        normal = normal.reshape(normal.shape[0] * normal.shape[1], normal.shape[2], normal.shape[3])
-
-        # Flow (prev -> curr)
-        # flow = [torch.from_numpy(d["flow_fwd"].astype(np.float32)).unsqueeze(0) for d in data[:-1]]
-        # flow = torch.cat(flow, dim=0)  # (num_frames,H,W,2)
-        # flow = self._resize(flow, mode="bilinear", is_flow=True)
-        # flow = flow.reshape(flow.shape[0] * flow.shape[1], flow.shape[2], flow.shape[3])
-
-        T = [self._parse_cam2world(d["cam_states"]) for d in data]
-        T = [torch.from_numpy(t.astype(np.float32)) for t in T]
-        pose = torch.stack(T, dim=0)
+        rgb_frames = torch.stack(rgb_list, dim=0)
+        masks = torch.stack(mask_list, dim=0)
+        poses = torch.stack(pose_list, dim=0)
+        normals = torch.stack(normal_list, dim=0)
 
         return {
-            "rgb_frames": rgb_frames,   # (3*N,H,W)
-            "mask": mask,               # (N,H,W)
-            "pose": pose,               # (N-1, 6)
-            "gt_normals": normal,       # (N,H,W)
-            "item_id": os.path.basename(scene_dir)
+            "rgb_frames": rgb_frames,
+            "mask": masks,
+            "pose": poses,
+            "gt_normals": normals,
+            "item_id": obj_name,
         }
+    
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def visualize_sample(sample, save_path="dataset_vis_check.png"):
+    rgb_tensor = sample["rgb_frames"]
+    mask_tensor = sample["mask"]
+    normal_tensor = sample["gt_normals"]
+    
+    N = rgb_tensor.shape[0]
+    display_N = N
+    
+    fig, axes = plt.subplots(display_N, 3, figsize=(12, 4 * display_N))
+    fig.suptitle(f"Object: {sample['item_id']}", fontsize=14)
+    
+    for i in range(0, N):
+        rgb_img = rgb_tensor[i].permute(1, 2, 0).numpy()
+        mask_img = mask_tensor[i].numpy()
+        
+        normal_img = normal_tensor[i].permute(1, 2, 0).numpy()
+        normal_img = np.clip((normal_img + 1.0) / 2.0, 0, 1)
+
+        ax_rgb = axes[i, 0] if display_N > 1 else axes[0]
+        ax_mask = axes[i, 1] if display_N > 1 else axes[1]
+        ax_norm = axes[i, 2] if display_N > 1 else axes[2]
+        
+        ax_rgb.imshow(rgb_img)
+        ax_rgb.axis('off')
+        
+        ax_mask.imshow(mask_img, cmap='gray')
+        ax_mask.axis('off')
+        
+        ax_norm.imshow(normal_img)
+        ax_norm.axis('off')
+
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150)
 
 if __name__ == "__main__":
-    ROOT_DIR = '/rhf/yl366/Mirror3D'
-    dataset = Mirror3DDataset(ROOT_DIR, is_train=True)
-    for i in range(len(dataset)):
-        data = dataset[i]
-        print(f"Item {i}:")
-        print("  RGB Frames:", data['rgb_frames'].shape)
-        print("  Mask:", data['mask'].shape)
-        print("  Pose:", data['pose'].shape)
-        # print("  Flow:", data['flow'].shape)
-        print("  GT Normals:", data['gt_normals'].shape)
+    PROCESSED_DIR = '/rhf/yl366/Mirror3D/processed_dataset_merged/'
+    dataset = Mirror3DDataset(PROCESSED_DIR, is_train=True, min_frames=1, max_frames=1)
+    print(f"Dataset size: {len(dataset)}")
+    
+    if len(dataset) > 0:
+        idx = random.randint(0, len(dataset) - 1)
+        data = dataset[idx]
+        
+        print("RGB:", data['rgb_frames'].shape)
+        print("Mask:", data['mask'].shape)
+        print("Pose:", data['pose'].shape)
+        print("Normals:", data['gt_normals'].shape)
+        print("Item ID:", data['item_id'])
 
-        exit(0)
+        print("Dtype and Min/Max values:")
+        print(f"RGB dtype: {data['rgb_frames'].dtype}, min: {data['rgb_frames'].min().item()}, max: {data['rgb_frames'].max().item()}")
+        print(f"Mask dtype: {data['mask'].dtype}, min: {data['mask'].min().item()}, max: {data['mask'].max().item()}")
 
+        print(f"mask ratio: {data['mask'].mean().item()}")
+        
+        visualize_sample(data)
+    train_dataset = Mirror3DDataset(PROCESSED_DIR, is_train=True, min_frames=2, max_frames=8)
+    batch_sampler = DynamicFrameBatchSampler(len(train_dataset), batch_size=4, min_frames=2, max_frames=8, shuffle=True)
+    train_loader = DataLoader(train_dataset, batch_sampler=batch_sampler, num_workers=4)
+    # for batch in train_loader:
+    #     print("Batch RGB shape:", batch['rgb_frames'].shape)
+        # print("Batch Mask shape:", batch['mask'].shape)
+        # print("Batch Pose shape:", batch['pose'].shape)
+        # print("Batch Normals shape:", batch['gt_normals'].shape)
+        # print("Batch Item IDs:", batch['item_id'])

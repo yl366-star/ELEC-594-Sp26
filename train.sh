@@ -1,11 +1,16 @@
-CUDA_VISIBLE_DEVICES=3 nohup python script/train.py \
-  --data_root '/rhf/yl366/Mirror3D/' \
-  --epochs 20 \
-  --batch_size 1 \
-  --max_frames 30 \
-  --min_frames 2 \
-  --w_physics 0.1 \
-  --w_divergence 0.1 \
-  --w_weingarten 0.05 \
-  --w_integrability 0.05 \
-  > logs/run_gpu3.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 nohup python script/train.py \
+  --data_root '/rhf/yl366/Mirror3D/processed_dataset_merged/' \
+  --epochs 200 \
+  --batch_size 2 \
+  --max_frames 40 \
+  --min_frames 40 \
+  --lr 5e-5 \
+  --w_mask 1.0\
+  --w_divergence 0.0\
+  --w_physics 0.0 \
+  --num_workers 4 \
+  --w_normal 5.0 \
+  --use_gt_camera \
+  --debug_subset 20 \
+  --save_every_epochs 50 \
+  > logs/run_gpu1.log 2>&1 &

@@ -1,0 +1,1 @@
+CUDA_VISIBLE_DEVICES=2 python script/train.py --debug_subset 20 --epochs 500 --lr 1e-4

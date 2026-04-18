@@ -1,0 +1,50 @@
+Traceback (most recent call last):
+  File "/home/yl366/Weingartenmap_patch/script/train.py", line 1, in <module>
+    import torch
+ModuleNotFoundError: No module named 'torch'
+Traceback (most recent call last):
+  File "/home/yl366/Weingartenmap_patch/script/train.py", line 431, in <module>
+    train_main()
+  File "/home/yl366/Weingartenmap_patch/script/train.py", line 206, in train_main
+    vggt=VGGT.from_pretrained("facebook/VGGT-1B"),
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/yl366/.conda/envs/DAv3/lib/python3.12/site-packages/huggingface_hub/utils/_validators.py", line 89, in _inner_fn
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/home/yl366/.conda/envs/DAv3/lib/python3.12/site-packages/huggingface_hub/hub_mixin.py", line 559, in from_pretrained
+    instance = cls._from_pretrained(
+               ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/yl366/.conda/envs/DAv3/lib/python3.12/site-packages/huggingface_hub/hub_mixin.py", line 773, in _from_pretrained
+    model = cls(**model_kwargs)
+            ^^^^^^^^^^^^^^^^^^^
+  File "/home/yl366/Weingartenmap_patch/external/vggt/vggt/models/vggt.py", line 24, in __init__
+    self.camera_head = CameraHead(dim_in=2 * embed_dim) if enable_camera else None
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/yl366/Weingartenmap_patch/external/vggt/vggt/heads/camera_head.py", line 67, in __init__
+    self.poseLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim_in, 3 * dim_in, bias=True))
+                                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/yl366/.conda/envs/DAv3/lib/python3.12/site-packages/torch/nn/modules/linear.py", line 115, in __init__
+    self.reset_parameters()
+  File "/home/yl366/.conda/envs/DAv3/lib/python3.12/site-packages/torch/nn/modules/linear.py", line 124, in reset_parameters
+    init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+  File "/home/yl366/.conda/envs/DAv3/lib/python3.12/site-packages/torch/nn/init.py", line 575, in kaiming_uniform_
+    return tensor.uniform_(-bound, bound, generator=generator)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt
+Traceback (most recent call last):
+  File "/home/yl366/Weingartenmap_patch/script/train.py", line 12, in <module>
+    from Model.Dataset import Mirror3DDataset
+  File "/home/yl366/Weingartenmap_patch/script/../Model/Dataset.py", line 11, in <module>
+    import torchvision.transforms as T
+  File "/home/yl366/.conda/envs/DAv3/lib/python3.12/site-packages/torchvision/__init__.py", line 10, in <module>
+    from torchvision import _meta_registrations, datasets, io, models, ops, transforms, utils  # usort:skip
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/yl366/.conda/envs/DAv3/lib/python3.12/site-packages/torchvision/datasets/__init__.py", line 35, in <module>
+    from .kinetics import Kinetics
+  File "<frozen importlib._bootstrap>", line 1360, in _find_and_load
+  File "<frozen importlib._bootstrap>", line 1331, in _find_and_load_unlocked
+  File "<frozen importlib._bootstrap>", line 935, in _load_unlocked
+  File "<frozen importlib._bootstrap_external>", line 995, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1091, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1190, in get_data
+KeyboardInterrupt

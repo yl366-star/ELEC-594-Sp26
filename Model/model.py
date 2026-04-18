@@ -122,12 +122,14 @@ class WholeModel(nn.Module):
                 f"(patch_start_idx={self.patch_start_idx}, num_patch={num_patch})"
             )
 
+
         x = tokens[:, :, self.patch_start_idx:self.patch_start_idx + num_patch, :]
-        x = x.reshape(b * s, hp, wp, c).permute(0, 3, 1, 2).contiguous()
+        x = x.reshape(b*s, hp, wp, c).permute(0, 3, 1, 2).contiguous()
         return x, hp, wp
 
     def _build_multiscale_feats(self, aggregated_tokens_list, img_h, img_w):
         selected = [aggregated_tokens_list[idx] for idx in self.intermediate_layer_idx]
+        # print(f"Selected aggregated tokens shapes: {[t.shape for t in selected]}")  
         feat_maps = []
 
         for feat in selected:
@@ -156,13 +158,15 @@ class WholeModel(nn.Module):
             pose_params = self._prepare_pose_params(pose_pred)
 
         # pose_feat = self.pose_embed(rel_pose)
-            
+        print(f"Pose params shape after preparation: {pose_params.shape}")
+        rel_psoe = self._relative_pose(pose_params)
+        print(f"Relative pose shape: {rel_psoe.shape}")
 
         track_tokens = self.track_encoder(
             tracks=tracks,
             vis=vis,
             conf=conf,
-            pose_7d = pose_params,
+            pose_7d = rel_psoe,
         )
 
         multiscale_feats, patch_hw = self._build_multiscale_feats(
@@ -170,6 +174,9 @@ class WholeModel(nn.Module):
             img_h=h_img,
             img_w=w_img,
         )
+
+        # print(f"multiscale_feats lengths: {[f.shape for f in multiscale_feats]}")
+
 
         # print(f"Multiscale feature shapes: {[f.shape for f in multiscale_feats]}")
         # print(f"Track token shape: {track_tokens.shape}")
@@ -182,6 +189,8 @@ class WholeModel(nn.Module):
                 track_tokens=track_tokens,
             )
             feat_fused.append(fused)
+
+        # print(f"Fused feature shapes: {[f.shape for f in feat_fused]}")
 
         mask_logits = self.mask_head(feat_fused)
 

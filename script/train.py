@@ -2,29 +2,28 @@ import torch
 import torch.optim as optim
 import os
 import sys
+
+os.environ['OMP_NUM_THREADS'] = '2'
+torch.set_num_threads(1)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(BASE_DIR, 'external/RAFT/core'))
 sys.path.append(os.path.join(BASE_DIR, '..'))
 
 from Model.model import *
 from Model.Loss import *
-from Model.Dataset import Mirror3DDataset
-
+from Model.Dataset import Mirror3DDataset, DynamicFrameBatchSampler, TupleSafeSubset
 import argparse
 import tqdm
 import datetime
-
 import numpy as np
 import matplotlib.pyplot as plt
-
 import math
 import time
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, random_split, Subset
 from torch.nn.parallel import DistributedDataParallel as DDP
 import subprocess
-
-
 from torch.utils.tensorboard import SummaryWriter
 
 
@@ -61,10 +60,58 @@ def _select_ref_frame(pred_bhwc_or_bhwf3, ref_idx):
         return pred_bhwc_or_bhwf3
     return pred_bhwc_or_bhwf3[:, :, :, ref_idx, :]
 
+def assert_finite(x, name):
+    if x is None:
+        return
+    if not torch.is_tensor(x):
+        return
+    if not torch.isfinite(x).all():
+        bad = ~torch.isfinite(x)
+        print(f"\n[BAD] {name}")
+        print("shape:", tuple(x.shape))
+        print("num_bad:", bad.sum().item())
+        try:
+            x2 = torch.nan_to_num(x.detach())
+            print("min:", x2.min().item())
+            print("max:", x2.max().item())
+            print("mean:", x2.mean().item())
+        except Exception:
+            pass
+        raise RuntimeError(f"{name} has nan/inf")
+
+def check_model_grads(model):
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+        if not torch.isfinite(p.grad).all():
+            print(f"\n[BAD GRAD] {name}")
+            g = torch.nan_to_num(p.grad.detach())
+            print("grad min:", g.min().item())
+            print("grad max:", g.max().item())
+            print("grad mean:", g.mean().item())
+            raise RuntimeError(f"gradient nan/inf in {name}")
+
+def check_model_params(model):
+    for name, p in model.named_parameters():
+        if not torch.isfinite(p.data).all():
+            print(f"\n[BAD PARAM] {name}")
+            d = torch.nan_to_num(p.data.detach())
+            print("param min:", d.min().item())
+            print("param max:", d.max().item())
+            print("param mean:", d.mean().item())
+            raise RuntimeError(f"parameter nan/inf in {name}")
+
+def grad_global_norm(model):
+    total = 0.0
+    for p in model.parameters():
+        if p.grad is not None:
+            n = p.grad.detach().data.norm(2)
+            total += n.item() ** 2
+    return total ** 0.5
+
 def train_main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data_root", type=str, default='/rhf/yl366/Mirror3D/')
-
+    parser.add_argument("--data_root", type=str, default='/home/yl366/temp_dataset/processed_dataset_merged/')
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=20)
@@ -76,31 +123,39 @@ def train_main():
     parser.add_argument("--val_ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--log_every", type=int, default=500)
-    parser.add_argument("--save_dir", type=str, default="/rhf/yl366/ckpts/MirrorNormal")
-    parser.add_argument("--save_every_epochs", type=int, default=1)
+    parser.add_argument("--log_every", type=int, default=50)
+    parser.add_argument("--save_dir", type=str, default="/home/yl366/Weingartenmap_patch/ckpts/")
+    parser.add_argument("--save_every_epochs", type=int, default=10)
 
     parser.add_argument("--max_frames", type=int, default=20)
     parser.add_argument("--min_frames", type=int, default=2)
 
-
-
     parser.add_argument("--w_pose", type=float, default=0.0)
-    parser.add_argument("--w_mask", type=int, default=1.0)
+    parser.add_argument("--w_mask", type=float, default=0.1)
     parser.add_argument("--w_weingarten", type=float, default=0.0)
     parser.add_argument("--w_integrability", type=float, default=0.0)
-    parser.add_argument("--w_normal", type=float, default=1.0)
+    parser.add_argument("--w_normal", type=float, default=10.0)
     parser.add_argument("--w_physics", type=float, default=0.0)
     parser.add_argument("--w_divergence", type=float, default=0.0)
+
+    parser.add_argument("--debug_subset", type=int, default=0)
+    parser.add_argument("--disable_amp", action="store_true")
+    parser.add_argument("--shuffle_train", action="store_true")
+    parser.add_argument("--use_gt_camera", action="store_true")
+
+    parser.add_argument("--resume_from", type=int, default=0, help="epoch number to resume from")
+    parser.add_argument("--ckpt_to_load", type=str, default=None, help="Path to checkpoint to load model weights from (but not optimizer/scheduler)")
+    
     args = parser.parse_args()
 
     _set_seed(args.seed)
+    torch.autograd.set_detect_anomaly(True)
+
     times = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     save_dir = os.path.join(args.save_dir, f"train_{times}")
     os.makedirs(save_dir, exist_ok=True)
     log_file = open(os.path.join(save_dir, "train_log.txt"), "a")
 
-    # logging training configs
     try:
         git_hash = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
     except:
@@ -111,42 +166,54 @@ def train_main():
             f.write(f"{k}: {v}\n")
         f.write(f"\ngit_hash: {git_hash}\n")
 
-
-
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-
 
     writer = SummaryWriter(log_dir=os.path.join(save_dir, "tensorboard"))
 
     target_size = (args.target_h, args.target_w)
 
-    full_ds = Mirror3DDataset(DIR=args.data_root, target_size=target_size, is_train=True, max_frames=args.max_frames, min_frames=args.min_frames)
+    full_ds = Mirror3DDataset(args.data_root, target_size=target_size, max_frames=args.max_frames)
+
+    if args.debug_subset and args.debug_subset > 0:
+        n_keep = min(args.debug_subset, len(full_ds))
+        full_ds = TupleSafeSubset(full_ds, list(range(n_keep)))
+
     n_total = len(full_ds)
+    print(f"Total dataset size: {n_total}")
     n_val = max(1, int(round(n_total * args.val_ratio)))
     n_train = max(1, n_total - n_val)
     train_ds, val_ds = random_split(full_ds, [n_train, n_val], generator=torch.Generator().manual_seed(args.seed))
 
+    train_ds = TupleSafeSubset(full_ds, train_ds.indices)
+    val_ds = TupleSafeSubset(full_ds, val_ds.indices)
+
+    batch_sampler = DynamicFrameBatchSampler(
+        dataset_len=len(train_ds),
+        batch_size=args.batch_size, 
+        shuffle=args.shuffle_train, 
+        min_frames=args.min_frames, max_frames=args.max_frames, 
+        drop_last=False, seed=args.seed)
+
     train_loader = DataLoader(
         train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
+        batch_sampler=batch_sampler,
         num_workers=args.num_workers,
         pin_memory=True,
-        drop_last=True,
     )
     val_loader = DataLoader(
         val_ds,
-        batch_size=args.batch_size,
+        batch_size=1,
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=True,
         drop_last=False,
     )
 
-    model =  WholeModel(
+    model = WholeModel(
         encoder=VGGTVisualEncoderWrapper(
             vggt=VGGT.from_pretrained("facebook/VGGT-1B"),
             freeze_encoder=True,
+            unfreeze_last_n_blocks=2,
             unfreeze_camera_head=False,
             unfreeze_point_head=False,
             unfreeze_depth_head=False,
@@ -155,8 +222,6 @@ def train_main():
         patch_size=14,
         patch_start_idx=5,
     ).to(device)
-
-    model.train()
 
     if torch.cuda.is_available():
         n_gpus = torch.cuda.device_count()
@@ -167,8 +232,20 @@ def train_main():
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.05)
 
-    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
-
+    scaler = torch.amp.GradScaler('cuda', enabled=not args.disable_amp)
+    ckpt_path =  args.ckpt_to_load if args.ckpt_to_load is not None else os.path.join(save_dir, f"epoch_{args.resume_from:03d}.pt")
+    if os.path.exists(ckpt_path):
+        print(f"Loading checkpoint from {ckpt_path}")
+        checkpoint = torch.load(ckpt_path, map_location=device)
+        state_dict = checkpoint['model']
+        if not isinstance(model, torch.nn.DataParallel) and list(state_dict.keys())[0].startswith('module.'):
+            state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
+        
+        model.load_state_dict(state_dict)
+        opt.load_state_dict(checkpoint['opt'])
+        scheduler.load_state_dict(checkpoint['scheduler'])
+        global_step = checkpoint.get('global_step', 0)
+    
     global_step = 0
 
     def run_one_epoch(loader, train=True, epoch=1):
@@ -176,111 +253,141 @@ def train_main():
         model.train(train)
         total_loss, total_ln, total_lw, total_li, total_lphys = 0.0, 0.0, 0.0, 0.0, 0.0
         count = 0
-
         logged_images_this_epoch = False
 
         for it, batch in tqdm.tqdm(enumerate(loader), total=len(loader), desc="Train" if train else "Val"):
-            batch = _move_to_device(batch, device)
+            batch_cpu = batch
+            try:
+                batch = _move_to_device(batch, device)
 
-            rgb = batch["rgb_frames"]
-            gt = batch["gt_normals"]
-            mask = batch["mask"] 
-            pose_in = batch.get("pose", None)
+                assert_finite(batch["rgb_frames"], "batch/rgb_frames")
+                assert_finite(batch["gt_normals"], "batch/gt_normals")
+                assert_finite(batch["mask"], "batch/mask")
+                assert_finite(batch.get("pose", None), "batch/pose")
 
-            B, S, C, H, W = rgb.shape
+                rgb = batch["rgb_frames"]
+                gt = batch["gt_normals"]
+                mask = batch["mask"]
+                pose_in = batch.get("pose", None)
 
-            gt = gt.view(B, S, 3, H, W)
-            mask = mask.view(B, S, 1, H, W)
-            
+                B, S, C, H, W = rgb.shape
 
-            # with torch.amp.autocast(device_type="cuda", enabled=(device.type == "cuda")):
-            prediction = model(rgb, grid_size=50, use_gt_camera=(pose_in is not None), gt_camera_params=pose_in)
-            
-            
-            pred_normals = prediction["normal"].float()
-            mask_logits = prediction["mask_logits"].float()
-            raw_tracks = prediction["tracks"].float() 
-            raw_pose_pred = prediction["raw_pose_pred"].float()
+                gt = gt.view(B, S, 3, H, W)
+                mask = mask.view(B, S, 1, H, W)
 
-            # print all shapes for debugging
-            # print(f"rgb: {rgb.shape}, gt: {gt.shape}, mask: {mask.shape}, pose_in: {pose_in.shape if pose_in is not None else None}")
-            # print(f"pred_normals: {pred_normals.shape}, mask_logits: {mask_logits.shape}, raw_tracks: {raw_tracks.shape}, raw_pose_pred: {raw_pose_pred.shape}")
+                if mask.sum().item() < 1:
+                    raise RuntimeError(f"empty mask at epoch={epoch}, iter={it}")
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=not args.disable_amp):
+                    prediction = model(rgb, grid_size=50, use_gt_camera=True, gt_camera_params=pose_in)
 
-            loss, parts = combined_mirror_geometry_loss(
-                pred_normals=pred_normals,
-                gt_normals=gt,
-                pred_pose=raw_pose_pred,
-                gt_pose=pose_in,
-                pred_mask=mask_logits,
-                gt_mask=mask,
-                tracks=raw_tracks,
-                w_normal=args.w_normal,
-                w_weingarten=args.w_weingarten,
-                w_integrability=args.w_integrability,
-                w_mask=args.w_mask,
-                w_pose=args.w_pose,
-                w_physics=args.w_physics,        
-                w_divergence=args.w_divergence,   
-                weingarten_eps=1e-3,
-                integrability_eps=1e-3,
-                mask_erode_k=1,
-            )
+                    # assert_finite(prediction["normal"], "prediction/normal")
+                    # assert_finite(prediction["mask_logits"], "prediction/mask_logits")
+                    # assert_finite(prediction.get("tracks"), "prediction/tracks")
+                    # assert_finite(prediction.get("raw_pose_pred"), "prediction/raw_pose_pred")
 
-            if train:
-                opt.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
-                if args.grad_clip is not None and args.grad_clip > 0:
-                    scaler.unscale_(opt)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
-                scaler.step(opt)
-                scaler.update()
-                
-                writer.add_scalar("Train/Total_Loss", loss.item(), global_step)
-                writer.add_scalar("Train/Loss_Normal", parts["normal"].item(), global_step)
-                writer.add_scalar("Train/Loss_Weingarten", parts["weingarten"].item(), global_step)
-                writer.add_scalar("Train/Loss_Integrability", parts["integrability"].item(), global_step)
+                    pred_normals = prediction["normal"].float()
+                    mask_logits = prediction["mask_logits"].float()
+                    raw_tracks = prediction.get("tracks", torch.zeros_like(pred_normals)).float()
+                    raw_pose_pred = prediction.get("raw_pose_pred", torch.zeros_like(pred_normals)).float()
+
+                    # print(raw_pose_pred.shape, pose_in.shape)
+
+                    loss, parts = combined_mirror_geometry_loss(
+                        pred_normals=pred_normals,
+                        gt_normals=gt,
+                        pred_pose=raw_pose_pred,
+                        gt_pose=pose_in,
+                        pred_mask=mask_logits,
+                        gt_mask=mask,
+                        tracks=raw_tracks,
+                        w_normal=args.w_normal,
+                        w_weingarten=args.w_weingarten,
+                        w_integrability=args.w_integrability,
+                        w_mask=args.w_mask,
+                        w_pose=args.w_pose,
+                        w_physics=args.w_physics,
+                        w_divergence=args.w_divergence,
+                        weingarten_eps=1e-3,
+                        integrability_eps=1e-3,
+                        mask_erode_k=1,
+                    )
+
+                    assert_finite(loss, "loss/total")
+                    for k, v in parts.items():
+                        assert_finite(v, f"loss_part/{k}")
+
+                if train:
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+
+                    check_model_grads(model)
+                    gnorm = grad_global_norm(model)
+
+                    if args.grad_clip is not None and args.grad_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
+
+                    opt.step()
+                    check_model_params(model)
+
+                    writer.add_scalar("Train/Total_Loss", loss.item(), global_step)
+                    writer.add_scalar("Train/Loss_Normal", parts["normal"].item(), global_step)
+                    writer.add_scalar("Train/Loss_Mask", parts["mask"].item(), global_step)
+                    # writer.add_scalar("Train/Loss_Weingarten", parts.get("weingarten", torch.tensor(0.0)).item(), global_step)
+                    # writer.add_scalar("Train/Loss_Integrability", parts.get("integrability", torch.tensor(0.0)).item(), global_step)
+                    # if "physics" in parts:
+                    #     writer.add_scalar("Train/Loss_Physics", parts["physics"].item(), global_step)
+                    # if "divergence" in parts:
+                    #     writer.add_scalar("Train/Loss_Divergence", parts["divergence"].item(), global_step)
+                    writer.add_scalar("Train/Grad_Norm", gnorm, global_step)
+                    writer.add_scalar("LR", opt.param_groups[0]["lr"], global_step)
+
+                    global_step += 1
+
+                    if args.log_every > 0 and (global_step % args.log_every == 0):
+                        lr_now = opt.param_groups[0]["lr"]
+                        log_file.write(
+                            f"step={global_step} epoch={epoch} iter={it} lr={lr_now:.6f} "
+                            f"loss={loss.item():.7f} ln={parts['normal'].item():.7f} "
+                            f"lw={parts.get('weingarten', torch.tensor(0.0)).item():.7f} li={parts.get('integrability', torch.tensor(0.0)).item():.7f} "
+                            f"l_physics={parts['physics'].item():.7f} " if "physics" in parts else ""
+                            f"l_divergence={parts['divergence'].item():.7f} " if "divergence" in parts else ""
+                        )
+                        log_file.flush()
+
+                if not logged_images_this_epoch:
+                    mode = "Train" if train else "Val"
+                    step_to_log = global_step if train else epoch
+
+                    writer.add_image(f"{mode}/RGB", rgb[0, 0], step_to_log)
+                    pred_n_vis = (pred_normals[0, 0] + 1.0) / 2.0
+                    gt_n_vis = (gt[0, 0] + 1.0) / 2.0
+                    writer.add_image(f"{mode}/Normal_Pred", pred_n_vis, step_to_log)
+                    writer.add_image(f"{mode}/Normal_GT", gt_n_vis, step_to_log)
+                    mask_prob_vis = torch.sigmoid(mask_logits[0, 0])
+                    writer.add_image(f"{mode}/Mask_Pred", mask_prob_vis, step_to_log)
+                    writer.add_image(f"{mode}/Mask_GT", mask[0, 0], step_to_log)
+
+                    logged_images_this_epoch = True
+
+                total_loss += float(loss.detach().item())
+                total_ln += float(parts["normal"].detach().item())
+                total_lw += float(parts.get("weingarten", torch.tensor(0.0)).detach().item())
+                total_li += float(parts.get("integrability", torch.tensor(0.0)).detach().item())
                 if "physics" in parts:
-                    writer.add_scalar("Train/Loss_Physics", parts["physics"].item(), global_step)
-                writer.add_scalar("LR", opt.param_groups[0]["lr"], global_step)
-                
-                global_step += 1
+                    total_lphys += float(parts["physics"].detach().item())
+                count += 1
 
-                if args.log_every > 0 and (global_step % args.log_every == 0):
-                    lr_now = opt.param_groups[0]["lr"]
-                    log_file.write(f"step={global_step} epoch={epoch} iter={it} lr={lr_now:.6f} loss={loss.item():.5f} "
-                                f"ln={parts['normal'].item():.5f} lw={parts['weingarten'].item():.5f}\n")
-                    log_file.flush()
-
-
-            # --- TensorBoard 图像可视化 (每个 Epoch 每个模式仅记录一次) ---
-            if not logged_images_this_epoch:
-                mode = "Train" if train else "Val"
-                step_to_log = global_step if train else epoch
-                
-                # 取 Batch 中的第一个序列的参考帧 (第0帧)
-                # RGB 从 [0, 1] 直接记录
-                writer.add_image(f"{mode}/RGB", rgb[0, 0], step_to_log)
-                
-                # 法线从 [-1, 1] 映射到 [0, 1] 才能正确显示颜色
-                pred_n_vis = (pred_normals[0, 0] + 1.0) / 2.0
-                gt_n_vis = (gt[0, 0] + 1.0) / 2.0
-                writer.add_image(f"{mode}/Normal_Pred", pred_n_vis, step_to_log)
-                writer.add_image(f"{mode}/Normal_GT", gt_n_vis, step_to_log)
-                
-                # Mask 经过 Sigmoid 后映射到 [0, 1]
-                mask_prob_vis = torch.sigmoid(mask_logits[0, 0])
-                writer.add_image(f"{mode}/Mask_Pred", mask_prob_vis, step_to_log)
-                writer.add_image(f"{mode}/Mask_GT", mask[0, 0], step_to_log)
-                
-                logged_images_this_epoch = True
-
-            total_loss += float(loss.detach().item())
-            total_ln += float(parts["normal"].detach().item())
-            total_lw += float(parts["weingarten"].detach().item())
-            total_li += float(parts["integrability"].detach().item())
-            if "physics" in parts:
-                total_lphys += float(parts["physics"].detach().item())
-            count += 1
+            except Exception as e:
+                save_dict = {"epoch": epoch, "iter": it}
+                if isinstance(batch_cpu, dict):
+                    for k, v in batch_cpu.items():
+                        if torch.is_tensor(v):
+                            save_dict[k] = v.detach().cpu()
+                        else:
+                            save_dict[k] = v
+                torch.save(save_dict, os.path.join(save_dir, f"bad_batch_e{epoch:03d}_i{it:06d}.pt"))
+                print(f"\n[CRASH] saved bad batch: epoch={epoch}, iter={it} to {save_dir}")
+                raise e
 
         if count == 0:
             return 0.0, 0.0, 0.0, 0.0, 0.0
@@ -288,7 +395,10 @@ def train_main():
 
     best_val = float("inf")
 
-    for epoch in range(1, args.epochs + 1):
+
+
+    for epoch in range(args.resume_from + 1, args.epochs + 1):
+        batch_sampler.set_epoch(epoch)
         t0 = time.time()
         total_loss, total_ln, total_lw, total_li, total_lphys = run_one_epoch(train_loader, train=True, epoch=epoch)
 
@@ -296,13 +406,7 @@ def train_main():
             va_loss, va_ln, va_lw, va_li, va_lphys = run_one_epoch(val_loader, train=False, epoch=epoch)
 
         scheduler.step()
-
         dt = time.time() - t0
-        # print(
-        #     f"epoch={epoch}/{args.epochs} time={dt:.1f}s "
-        #     f"train(loss={total_loss:.5f}, ln={total_ln:.5f}, lw={total_lw:.5f}, li={total_li:.5f}) "
-        #     f"val(loss={va_loss:.5f}, ln={va_ln:.5f}, lw={va_lw:.5f}, li={va_li:.5f})"
-        # )
 
         ckpt = {
             "epoch": epoch,
@@ -312,6 +416,7 @@ def train_main():
             "scheduler": scheduler.state_dict(),
             "args": vars(args),
             "val_loss": va_loss,
+            "scaler": scaler.state_dict(),
         }
 
         if (epoch % max(1, args.save_every_epochs)) == 0:
@@ -320,10 +425,16 @@ def train_main():
         if va_loss < best_val:
             best_val = va_loss
             torch.save(ckpt, os.path.join(save_dir, "best.pt"))
-        
-    
+
+        log_file.write(
+            f"epoch={epoch}/{args.epochs} time={dt:.1f}s "
+            f"train(loss={total_loss:.7f}, ln={total_ln:.7f}, lw={total_lw:.7f}, li={total_li:.7f}, lphys={total_lphys:.7f}) "
+            f"val(loss={va_loss:.7f}, ln={va_ln:.7f}, lw={va_lw:.7f}, li={va_li:.7f}, lphys={va_lphys:.7f})\n"
+        )
+        log_file.flush()
+
     writer.close()
+    log_file.close()
 
 if __name__ == "__main__":
     train_main()
-

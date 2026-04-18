@@ -48,7 +48,15 @@ class CrossAttentionFusion(nn.Module):
         self.image_res_proj = nn.Identity() if image_dim == out_dim else nn.Conv2d(image_dim, out_dim, kernel_size=1)
 
     def forward(self, image_features, track_tokens, track_valid_mask=None):
+        if track_tokens.dim() == 4:
+            B, N, P, C = track_tokens.shape
+            track_tokens = track_tokens.reshape(B*N, P, C)
+        
         B, _, H, W = image_features.shape
+
+        # print(f"CrossAttentionFusion forward: B={B}, H={H}, W={W}")
+        # print(f"CrossAttentionFusion forward: track_tokens shape: {track_tokens.shape}, track_valid_mask shape: {track_valid_mask.shape if track_valid_mask is not None else None}")
+        # print("CrossAttentionFusion forward: image_features shape:", image_features.shape)
 
         q_spatial = self.image_in(image_features)
         q = q_spatial.flatten(2).transpose(1, 2)
@@ -93,7 +101,7 @@ class FusionModule(nn.Module):
         ff_dim=1024,
         out_dim=None,
         dropout=0.0,
-    ):
+    ):  
         super().__init__()
 
         if out_dim is None:
@@ -117,6 +125,7 @@ class FusionModule(nn.Module):
 
     def forward(self, image_features, track_tokens, track_valid_mask=None):
         x = image_features
+        # print(f"Initial image_features shape: {image_features.shape}, track_tokens shape: {track_tokens.shape}, track_valid_mask shape: {track_valid_mask.shape if track_valid_mask is not None else None}")
         for block in self.blocks:
             x = block(x, track_tokens, track_valid_mask)
         return x

@@ -6,6 +6,7 @@ import torch.nn.functional as F
 import matplotlib.pyplot as plt
 from torch.utils.data import DataLoader
 import sys
+import tqdm
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(BASE_DIR, 'external/RAFT/core'))
@@ -76,7 +77,7 @@ def evaluate(model, dataloader, device, save_dir, error_vmax, visualize=False):
     mask_iou = []
 
     with torch.no_grad():
-        for batch_idx, batch in enumerate(dataloader):
+        for batch_idx, batch in tqdm.tqdm(enumerate(dataloader), total=len(dataloader), desc="Evaluating"):
             batch = _move_to_device(batch, device)
             
             rgb = batch["rgb_frames"]
@@ -180,10 +181,10 @@ def main():
     p.add_argument("--target_h", type=int, default=336)
     p.add_argument("--target_w", type=int, default=336)
     p.add_argument("--batch_size", type=int, default=1)
-    p.add_argument("--num_workers", type=int, default=4)
+    p.add_argument("--num_workers", type=int, default=8)
     p.add_argument("--max_frames", type=int, default=20)
     p.add_argument("--min_frames", type=int, default=2)
-    p.add_argument("--save_dir", type=str, default="/rhf/yl366/eval_results/MirrorNormal")
+    p.add_argument("--save_dir", type=str, default="/home/yl366/eval_results/")
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--error_vmax", type=float, default=30.0)
     p.add_argument("--visualize", action="store_true")
@@ -197,7 +198,7 @@ def main():
     model = load_ckpt_model(args.ckpt, device)
 
     ds = Mirror3DDataset(
-        DIR=args.data_root,
+        processed_dir=args.data_root,
         target_size=(args.target_h, args.target_w),
         is_train=(args.split == "train"),
         max_frames=args.max_frames,

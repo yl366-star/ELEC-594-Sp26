@@ -1,9 +1,0 @@
-ckpt: /rhf/yl366/ckpts/MirrorNormal/train_20260317_171242/best.pt
-data_root: /rhf/yl366/Mirror3D/
-split: val
-batch_size: 4
-num_frames: 5
-use_mask: True
-use_flow: True
-mean_MAE_deg(one_batch): 0.591496
-median_MAE_deg(one_batch): 0.566755

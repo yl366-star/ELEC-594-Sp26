@@ -11,6 +11,7 @@ class VGGTVisualEncoderWrapper(nn.Module):
         vggt: nn.Module,
         checkpoint_path: Optional[str] = None,
         freeze_encoder: bool = True,
+        unfreeze_last_n_blocks: int = 0,
         unfreeze_camera_head: bool = False,
         unfreeze_point_head: bool = False,
         unfreeze_depth_head: bool = False,
@@ -23,11 +24,33 @@ class VGGTVisualEncoderWrapper(nn.Module):
         if checkpoint_path is not None:
             self._load_pretrained(checkpoint_path, strict=strict_load)
 
+        
+        if freeze_encoder and unfreeze_last_n_blocks > 0:
+            self._unfreeze_last_n_blocks(self.vggt.aggregator, unfreeze_last_n_blocks)
+
         self._set_module_requires_grad(self.vggt.aggregator, not freeze_encoder)
         self._set_module_requires_grad(self.vggt.camera_head, unfreeze_camera_head)
         self._set_module_requires_grad(self.vggt.point_head, unfreeze_point_head)
         self._set_module_requires_grad(self.vggt.depth_head, unfreeze_depth_head)
         self._set_module_requires_grad(self.vggt.track_head, unfreeze_track_head)
+
+    
+    def _unfreeze_last_n_blocks(self, module: Optional[nn.Module], n: int):
+        blocks = None
+        if hasattr(module, "blocks"):
+            blocks = module.blocks
+        elif hasattr(module, "layers"):
+            blocks = module.layers
+        
+        if blocks is not None and len(blocks) >= n:
+            for block in blocks[-n:]:
+                self._set_module_requires_grad(block, True)
+            
+            if hasattr(module, "norm") and module.norm is not None:
+                self._set_module_requires_grad(module.norm, True)
+                
+            
+
 
     @staticmethod
     def _set_module_requires_grad(module: Optional[nn.Module], requires_grad: bool):
