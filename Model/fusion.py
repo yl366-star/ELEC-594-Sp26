@@ -64,9 +64,6 @@ class CrossAttentionFusion(nn.Module):
         k = self.track_k_proj(track_tokens)
         v = self.track_v_proj(track_tokens)
 
-        k = k.squeeze(0)
-        v = v.squeeze(0)
-
         key_padding_mask = None
         if track_valid_mask is not None:
             key_padding_mask = ~track_valid_mask.bool()

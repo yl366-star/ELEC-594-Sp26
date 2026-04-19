@@ -17,7 +17,7 @@ from Model.VGGT import *
 from Model.Mask import *
 from vggt.models.vggt import VGGT
 from Model.fusion import FusionModule
-from Model.track_encoder import TrajectoryTokenEncoder, RelPoseEmbed
+from Model.track_encoder import TrajectoryTokenEncoder
 from typing import List, Optional, Tuple, Union
 
 
@@ -29,7 +29,6 @@ class WholeModel(nn.Module):
         patch_start_idx=5,
         mask_in_dim=(2048, 2048, 2048, 2048),
         normal_in_dims=(2048, 2048, 2048, 2048),
-        pose_in_dim=7,
         pose_embed_dim=128,
         track_embed_dim=128,
         out_channels: List[int] = [256, 512, 1024, 1024],
@@ -69,10 +68,6 @@ class WholeModel(nn.Module):
             pose_dim=pose_embed_dim,
             embed_dim=track_embed_dim,
         )
-        self.pose_embed = RelPoseEmbed(
-            in_dim=pose_in_dim,
-            embed_dim=pose_embed_dim,
-        )
 
     def _prepare_pose_params(self, pose_params):
         if pose_params is None:
@@ -89,16 +84,6 @@ class WholeModel(nn.Module):
         if pose_params.dim() == 2:
             pose_params = pose_params.unsqueeze(0)
         return pose_params
-
-    def _relative_pose(self, pose_params):
-        ref_t = pose_params[:, :1, :3]
-        ref_q = pose_params[:, :1, 3:7]
-
-        rel_t = pose_params[:, :, :3] - ref_t
-        rel_q = pose_params[:, :, 3:7]
-        rel_q = rel_q / (rel_q.norm(dim=-1, keepdim=True) + 1e-8)
-
-        return torch.cat([rel_t, rel_q], dim=-1)
 
     def _tokens_to_map(self, tokens, img_h, img_w):
         if isinstance(tokens, (tuple, list)):
@@ -157,16 +142,11 @@ class WholeModel(nn.Module):
         else:
             pose_params = self._prepare_pose_params(pose_pred)
 
-        # pose_feat = self.pose_embed(rel_pose)
-        print(f"Pose params shape after preparation: {pose_params.shape}")
-        rel_psoe = self._relative_pose(pose_params)
-        print(f"Relative pose shape: {rel_psoe.shape}")
-
         track_tokens = self.track_encoder(
             tracks=tracks,
             vis=vis,
             conf=conf,
-            pose_7d = rel_psoe,
+            pose_7d = pose_params,
         )
 
         multiscale_feats, patch_hw = self._build_multiscale_feats(
@@ -219,7 +199,8 @@ class WholeModel(nn.Module):
                 mode="bilinear",
                 align_corners=False,
             )
-        normal = F.normalize(normal, dim=1, eps=1e-6)
+        # Normal.py already normalizes per-pixel xyz on (B*S, 3, H, W).
+        # Do NOT re-normalize here: on (B, S, 3, H, W) dim=1 is the frame axis, not xyz.
 
         mask_logits = mask_logits.view(b, s, 1, h_img, w_img)
         mask_prob = mask_prob.view(b, s, 1, h_img, w_img)

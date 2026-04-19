@@ -213,7 +213,7 @@ def train_main():
         encoder=VGGTVisualEncoderWrapper(
             vggt=VGGT.from_pretrained("facebook/VGGT-1B"),
             freeze_encoder=True,
-            unfreeze_last_n_blocks=2,
+            unfreeze_last_n_blocks=0,
             unfreeze_camera_head=False,
             unfreeze_point_head=False,
             unfreeze_depth_head=False,
@@ -223,30 +223,32 @@ def train_main():
         patch_start_idx=5,
     ).to(device)
 
-    if torch.cuda.is_available():
-        n_gpus = torch.cuda.device_count()
-        print(f"Using {n_gpus} GPUs")
-        if n_gpus > 1:
-            model = torch.nn.DataParallel(model)
-
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.05)
 
-    scaler = torch.amp.GradScaler('cuda', enabled=not args.disable_amp)
-    ckpt_path =  args.ckpt_to_load if args.ckpt_to_load is not None else os.path.join(save_dir, f"epoch_{args.resume_from:03d}.pt")
+
+    global_step = 0
+    ckpt_path = args.ckpt_to_load if args.ckpt_to_load is not None else os.path.join(save_dir, f"epoch_{args.resume_from:03d}.pt")
     if os.path.exists(ckpt_path):
         print(f"Loading checkpoint from {ckpt_path}")
         checkpoint = torch.load(ckpt_path, map_location=device)
         state_dict = checkpoint['model']
         if not isinstance(model, torch.nn.DataParallel) and list(state_dict.keys())[0].startswith('module.'):
             state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
-        
+
         model.load_state_dict(state_dict)
         opt.load_state_dict(checkpoint['opt'])
         scheduler.load_state_dict(checkpoint['scheduler'])
         global_step = checkpoint.get('global_step', 0)
-    
-    global_step = 0
+        print(f"Resumed at global_step={global_step}")
+
+    if torch.cuda.is_available():
+        n_gpus = torch.cuda.device_count()
+        print(f"Using {n_gpus} GPUs")
+        if n_gpus > 1:
+            model = torch.nn.DataParallel(model)
+
+    scaler = torch.amp.GradScaler('cuda', enabled=not args.disable_amp)
 
     def run_one_epoch(loader, train=True, epoch=1):
         nonlocal global_step
@@ -278,7 +280,11 @@ def train_main():
                 if mask.sum().item() < 1:
                     raise RuntimeError(f"empty mask at epoch={epoch}, iter={it}")
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=not args.disable_amp):
-                    prediction = model(rgb, grid_size=50, use_gt_camera=True, gt_camera_params=pose_in)
+                    prediction = model(
+                        rgb, grid_size=50,
+                        use_gt_camera=args.use_gt_camera,
+                        gt_camera_params=pose_in if args.use_gt_camera else None,
+                    )
 
                     # assert_finite(prediction["normal"], "prediction/normal")
                     # assert_finite(prediction["mask_logits"], "prediction/mask_logits")
@@ -318,7 +324,8 @@ def train_main():
 
                 if train:
                     opt.zero_grad(set_to_none=True)
-                    loss.backward()
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
 
                     check_model_grads(model)
                     gnorm = grad_global_norm(model)
@@ -326,7 +333,8 @@ def train_main():
                     if args.grad_clip is not None and args.grad_clip > 0:
                         torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
 
-                    opt.step()
+                    scaler.step(opt)
+                    scaler.update()
                     check_model_params(model)
 
                     writer.add_scalar("Train/Total_Loss", loss.item(), global_step)
@@ -358,7 +366,9 @@ def train_main():
                     mode = "Train" if train else "Val"
                     step_to_log = global_step if train else epoch
 
-                    writer.add_image(f"{mode}/RGB", rgb[0, 0], step_to_log)
+                    _mean = torch.tensor([0.485, 0.456, 0.406], device=rgb.device).view(3, 1, 1)
+                    _std  = torch.tensor([0.229, 0.224, 0.225], device=rgb.device).view(3, 1, 1)
+                    writer.add_image(f"{mode}/RGB", (rgb[0, 0] * _std + _mean).clamp(0, 1), step_to_log)
                     pred_n_vis = (pred_normals[0, 0] + 1.0) / 2.0
                     gt_n_vis = (gt[0, 0] + 1.0) / 2.0
                     writer.add_image(f"{mode}/Normal_Pred", pred_n_vis, step_to_log)
