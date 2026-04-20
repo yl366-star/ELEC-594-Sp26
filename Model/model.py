@@ -6,7 +6,6 @@ import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# print(f"Base directory: {BASE_DIR}")
 sys.path.append(os.path.join(BASE_DIR, "external/vggt"))
 
 from Model.geometry_utils import *
@@ -15,7 +14,6 @@ from Model.blocks import *
 from Model.Normal import *
 from Model.VGGT import *
 from Model.Mask import *
-from vggt.models.vggt import VGGT
 from Model.fusion import FusionModule
 from Model.track_encoder import TrajectoryTokenEncoder
 from typing import List, Optional, Tuple, Union
@@ -25,6 +23,7 @@ class WholeModel(nn.Module):
     def __init__(
         self,
         encoder,
+        backbone_type: str = "vggt",   # "vggt" or "da3"
         patch_size=14,
         patch_start_idx=5,
         mask_in_dim=(2048, 2048, 2048, 2048),
@@ -36,6 +35,7 @@ class WholeModel(nn.Module):
     ):
         super().__init__()
         self.encoder = encoder
+        self.backbone_type = backbone_type
         self.patch_size = patch_size
         self.patch_start_idx = patch_start_idx
         self.intermediate_layer_idx = intermediate_layer_idx
@@ -123,17 +123,31 @@ class WholeModel(nn.Module):
 
         return feat_maps, (hp, wp)
 
-    def forward(self, x, grid_size=20, use_gt_camera=False, gt_camera_params=None):
+    def forward(self, x, grid_size=20, use_gt_camera=False, gt_camera_params=None, use_ray_pose=False):
         b, s, _, h_img, w_img = x.shape
 
-        with torch.no_grad():
-            encoder_outputs = self.encoder(x, grid_size=grid_size)
+        enc_kwargs = dict(grid_size=grid_size)
+        if self.backbone_type == "da3":
+            enc_kwargs["use_ray_pose"] = use_ray_pose
 
-        aggregated_tokens_list = encoder_outputs["aggregated_tokens_list"]
-        tracks = encoder_outputs["track"]
-        vis = encoder_outputs["vis"]
-        conf = encoder_outputs["conf"]
-        pose_pred = encoder_outputs["pose_enc"]
+        with torch.no_grad():
+            encoder_outputs = self.encoder(x, **enc_kwargs)
+
+        if self.backbone_type == "da3":
+            multiscale_feats = encoder_outputs["feat_maps"]  # list of 4 [B*S, C, H//14, W//14]
+            tracks = encoder_outputs["tracks"]
+            vis    = encoder_outputs["vis"]
+            conf   = torch.ones_like(vis)                    # CoTracker3 has no per-point conf
+            pose_pred = encoder_outputs["pose_pred"]         # [B, S, 7] or None
+        else:
+            aggregated_tokens_list = encoder_outputs["aggregated_tokens_list"]
+            tracks    = encoder_outputs["track"]
+            vis       = encoder_outputs["vis"]
+            conf      = encoder_outputs["conf"]
+            pose_pred = encoder_outputs["pose_enc"]
+            multiscale_feats, _ = self._build_multiscale_feats(
+                aggregated_tokens_list, img_h=h_img, img_w=w_img
+            )
 
         if use_gt_camera:
             pose_params = self._prepare_pose_params(gt_camera_params)
@@ -146,13 +160,7 @@ class WholeModel(nn.Module):
             tracks=tracks,
             vis=vis,
             conf=conf,
-            pose_7d = pose_params,
-        )
-
-        multiscale_feats, patch_hw = self._build_multiscale_feats(
-            aggregated_tokens_list,
-            img_h=h_img,
-            img_w=w_img,
+            pose_7d=pose_params,
         )
 
         # print(f"multiscale_feats lengths: {[f.shape for f in multiscale_feats]}")
@@ -220,20 +228,18 @@ class WholeModel(nn.Module):
 
 
 if __name__ == "__main__":
+    from Model.DA3 import DA3VisualEncoderWrapper
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     model = WholeModel(
-        encoder=VGGTVisualEncoderWrapper(
-            vggt=VGGT.from_pretrained("facebook/VGGT-1B"),
-            freeze_encoder=True,
-            unfreeze_camera_head=True,
-            unfreeze_point_head=True,
-            unfreeze_depth_head=True,
-            unfreeze_track_head=True,
+        encoder=DA3VisualEncoderWrapper(
+            model_name="da3-large",
+            freeze_backbone=True,
         ),
+        backbone_type="da3",
         patch_size=14,
-        patch_start_idx=5,
+        patch_start_idx=5,   # unused for da3, kept for API compat
     ).to(device)
 
     model.eval()

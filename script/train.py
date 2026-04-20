@@ -10,7 +10,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(BASE_DIR, 'external/RAFT/core'))
 sys.path.append(os.path.join(BASE_DIR, '..'))
 
+BASE_DA3 = os.path.join(BASE_DIR, '..', 'external', 'Depth-Anything-3', 'src')
+sys.path.append(BASE_DA3)
+
 from Model.model import *
+from Model.DA3 import DA3VisualEncoderWrapper
 from Model.Loss import *
 from Model.Dataset import Mirror3DDataset, DynamicFrameBatchSampler, TupleSafeSubset
 import argparse
@@ -118,13 +122,14 @@ def train_main():
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--weight_decay", type=float, default=1e-4)
     parser.add_argument("--grad_clip", type=float, default=1.0)
-    parser.add_argument("--target_h", type=int, default=336)
-    parser.add_argument("--target_w", type=int, default=336)
+    parser.add_argument("--target_h", type=int, default=504)
+    parser.add_argument("--target_w", type=int, default=504)
     parser.add_argument("--val_ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--log_every", type=int, default=50)
     parser.add_argument("--save_dir", type=str, default="/home/yl366/Weingartenmap_patch/ckpts/")
+    parser.add_argument("--run_name", type=str, default=None, help="Optional suffix appended to the run directory name")
     parser.add_argument("--save_every_epochs", type=int, default=10)
 
     parser.add_argument("--max_frames", type=int, default=20)
@@ -139,6 +144,10 @@ def train_main():
     parser.add_argument("--w_divergence", type=float, default=0.0)
 
     parser.add_argument("--debug_subset", type=int, default=0)
+    parser.add_argument("--epoch_subset", type=int, default=0,
+                        help="If > 0, sample this many training scenes per epoch (different each epoch).")
+    parser.add_argument("--val_subset", type=int, default=0,
+                        help="If > 0, evaluate on a fixed random subset of this many val scenes.")
     parser.add_argument("--disable_amp", action="store_true")
     parser.add_argument("--shuffle_train", action="store_true")
     parser.add_argument("--use_gt_camera", action="store_true")
@@ -152,7 +161,8 @@ def train_main():
     torch.autograd.set_detect_anomaly(True)
 
     times = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    save_dir = os.path.join(args.save_dir, f"train_{times}")
+    run_tag = f"_{args.run_name}" if args.run_name else ""
+    save_dir = os.path.join(args.save_dir, f"train_{times}{run_tag}")
     os.makedirs(save_dir, exist_ok=True)
     log_file = open(os.path.join(save_dir, "train_log.txt"), "a")
 
@@ -185,7 +195,12 @@ def train_main():
     train_ds, val_ds = random_split(full_ds, [n_train, n_val], generator=torch.Generator().manual_seed(args.seed))
 
     train_ds = TupleSafeSubset(full_ds, train_ds.indices)
-    val_ds = TupleSafeSubset(full_ds, val_ds.indices)
+    val_indices = val_ds.indices
+    if args.val_subset > 0 and args.val_subset < len(val_indices):
+        rng = torch.Generator().manual_seed(args.seed)
+        perm = torch.randperm(len(val_indices), generator=rng)[:args.val_subset].tolist()
+        val_indices = [val_indices[i] for i in perm]
+    val_ds = TupleSafeSubset(full_ds, val_indices)
 
     batch_sampler = DynamicFrameBatchSampler(
         dataset_len=len(train_ds),
@@ -210,15 +225,12 @@ def train_main():
     )
 
     model = WholeModel(
-        encoder=VGGTVisualEncoderWrapper(
-            vggt=VGGT.from_pretrained("facebook/VGGT-1B"),
-            freeze_encoder=True,
+        encoder=DA3VisualEncoderWrapper(
+            model_name="da3-large",
+            freeze_backbone=True,
             unfreeze_last_n_blocks=0,
-            unfreeze_camera_head=False,
-            unfreeze_point_head=False,
-            unfreeze_depth_head=False,
-            unfreeze_track_head=False,
         ),
+        backbone_type="da3",
         patch_size=14,
         patch_start_idx=5,
     ).to(device)
@@ -294,7 +306,8 @@ def train_main():
                     pred_normals = prediction["normal"].float()
                     mask_logits = prediction["mask_logits"].float()
                     raw_tracks = prediction.get("tracks", torch.zeros_like(pred_normals)).float()
-                    raw_pose_pred = prediction.get("raw_pose_pred", torch.zeros_like(pred_normals)).float()
+                    _rpp = prediction.get("raw_pose_pred", None)
+                    raw_pose_pred = _rpp.float() if _rpp is not None else torch.zeros(B, S, 7, device=rgb.device)
 
                     # print(raw_pose_pred.shape, pose_in.shape)
 
@@ -408,9 +421,25 @@ def train_main():
 
 
     for epoch in range(args.resume_from + 1, args.epochs + 1):
-        batch_sampler.set_epoch(epoch)
+        if args.epoch_subset > 0 and args.epoch_subset < len(train_ds):
+            rng = torch.Generator().manual_seed(args.seed + epoch)
+            perm = torch.randperm(len(train_ds), generator=rng)[:args.epoch_subset].tolist()
+            epoch_ds = TupleSafeSubset(train_ds, perm)
+            epoch_sampler = DynamicFrameBatchSampler(
+                dataset_len=len(epoch_ds),
+                batch_size=args.batch_size,
+                shuffle=True,
+                min_frames=args.min_frames, max_frames=args.max_frames,
+                drop_last=False, seed=args.seed + epoch,
+            )
+            epoch_loader = DataLoader(epoch_ds, batch_sampler=epoch_sampler,
+                                      num_workers=args.num_workers, pin_memory=True)
+        else:
+            batch_sampler.set_epoch(epoch)
+            epoch_loader = train_loader
+
         t0 = time.time()
-        total_loss, total_ln, total_lw, total_li, total_lphys = run_one_epoch(train_loader, train=True, epoch=epoch)
+        total_loss, total_ln, total_lw, total_li, total_lphys = run_one_epoch(epoch_loader, train=True, epoch=epoch)
 
         with torch.no_grad():
             va_loss, va_ln, va_lw, va_li, va_lphys = run_one_epoch(val_loader, train=False, epoch=epoch)

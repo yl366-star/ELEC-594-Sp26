@@ -288,7 +288,7 @@ def curvature_flow_ranking_loss(
     mirror_mask,
     track_vis=None,
     flow_margin=1.0,
-    curv_margin=0.01,
+    curv_margin=0.0,
     neighborhood=50.0,
 ):
     B, S, N, _ = tracks.shape
@@ -382,7 +382,7 @@ def flow_divergence_sign_loss(
     track_vis=None,
     neighborhood=50.0,
     flow_margin=0.5,
-    curv_margin=0.01,
+    curv_margin=0.0,
 ):
     B, S, N, _ = tracks.shape
     _, _, _, H, W = pred_normals.shape

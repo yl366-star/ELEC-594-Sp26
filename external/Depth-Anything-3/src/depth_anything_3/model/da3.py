@@ -196,10 +196,10 @@ class DepthAnything3Net(nn.Module):
             pred_intrinsic[:, :, 1, 1] = pred_focal_lengths[:, :, 1] / 2 * height
             pred_intrinsic[:, :, 0, 2] = pred_principal_points[:, :, 0] * width * 0.5
             pred_intrinsic[:, :, 1, 2] = pred_principal_points[:, :, 1] * height * 0.5
-            del output.ray
-            del output.ray_conf
             output.extrinsics = pred_extrinsic
             output.intrinsics = pred_intrinsic
+            # ray and ray_conf are kept in output for downstream use
+            # (e.g. mirror-confidence masking in validate_ray_pose.py / DA3.py)
         return output
 
     def _process_depth_head(

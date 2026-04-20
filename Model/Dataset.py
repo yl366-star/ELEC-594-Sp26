@@ -87,7 +87,7 @@ class DynamicFrameBatchSampler(Sampler):
             return (self.dataset_len + self.batch_size - 1) // self.batch_size
 
 class Mirror3DDataset(Dataset):
-    def __init__(self, processed_dir, target_size=(336, 336), is_train=True, min_frames=10, max_frames=10):
+    def __init__(self, processed_dir, target_size=(336, 336), is_train=True, min_frames=20, max_frames=20):
         super().__init__()
         self.processed_dir = processed_dir
         self.target_size = target_size
@@ -130,7 +130,7 @@ class Mirror3DDataset(Dataset):
     
     def _sample_keys(self, valid_keys, target_num_frames=None, frame_stride=4):
         n = len(valid_keys)
-        print(f"Sampling keys: total={n}, target_num_frames={target_num_frames}, frame_stride={frame_stride}")
+        # print(f"Sampling keys: total={n}, target_num_frames={target_num_frames}, frame_stride={frame_stride}")
         # return random.sample(valid_keys, min(n, target_num_frames if target_num_frames is not None else self.max_frames))
         if target_num_frames is not None:
             num_frame = target_num_frames
@@ -151,7 +151,7 @@ class Mirror3DDataset(Dataset):
         else:
             start_idx = max(0, max_start // 2)
 
-        print(f"sampled keys: num_frame={num_frame}, frame_stride={frame_stride}, start_idx={start_idx}, max_start={max_start}")
+        # print(f"sampled keys: num_frame={num_frame}, frame_stride={frame_stride}, start_idx={start_idx}, max_start={max_start}")
 
         sampled = [valid_keys[start_idx + i * frame_stride] for i in range(num_frame)]
     

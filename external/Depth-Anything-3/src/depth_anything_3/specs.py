@@ -43,3 +43,5 @@ class Prediction:
     gaussians: Gaussians | None = None  # 3D gaussians
     aux: dict[str, Any] = None  #
     scale_factor: Optional[float] = None  # metric scale
+    ray: torch.Tensor | None = None       # B, S, 7, Hr, Wr  — patch-resolution ray map
+    ray_conf: torch.Tensor | None = None  # B, S, 1, Hr, Wr  — ray confidence
