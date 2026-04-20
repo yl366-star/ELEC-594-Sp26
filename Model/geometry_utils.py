@@ -100,6 +100,91 @@ def pose_7d_to_matrix_4x4(pose_7d):
     matrix[..., :3, 3] = t
     return matrix
 
+def skew_symmetric(omega):
+    """(..., 3) -> (..., 3, 3) skew-symmetric matrix [omega]_x"""
+    x, y, z = omega.unbind(-1)
+    zeros = torch.zeros_like(x)
+    rows = [
+        torch.stack([zeros,    -z,  y], dim=-1),
+        torch.stack([z,  zeros,    -x], dim=-1),
+        torch.stack([-y,     x, zeros], dim=-1),
+    ]
+    return torch.stack(rows, dim=-2)  # (..., 3, 3)
+
+
+def so3_log_map(R):
+    """
+    SO(3) log map: rotation matrix -> axis-angle vector omega.
+    (..., 3, 3) -> (..., 3)
+    omega direction = rotation axis, ||omega|| = rotation angle theta.
+    """
+    trace = R[..., 0, 0] + R[..., 1, 1] + R[..., 2, 2]
+    cos_theta = ((trace - 1.0) / 2.0).clamp(-1.0 + 1e-7, 1.0 - 1e-7)
+    theta = torch.acos(cos_theta)  # (...,)
+
+    # (R - R^T)/2 = sin(theta) * [n]_x  =>  [n]_x entries give sin(theta)*axis components
+    skew = (R - R.transpose(-1, -2)) / 2.0  # (..., 3, 3)
+    omega_unnorm = torch.stack(
+        [skew[..., 2, 1], skew[..., 0, 2], skew[..., 1, 0]], dim=-1
+    )  # (..., 3)  =  sin(theta) * axis
+
+    # Scale by theta / sin(theta) to recover axis*theta; limit -> 1 as theta -> 0
+    sin_t = torch.sin(theta)
+    coeff = torch.where(
+        theta < 1e-6,
+        torch.ones_like(theta),
+        theta / sin_t.clamp(min=1e-8),
+    )
+    return omega_unnorm * coeff.unsqueeze(-1)  # (..., 3)
+
+
+def se3_log_map(pose_7d):
+    """
+    SE(3) log map: 7D pose [qw,qx,qy,qz,tx,ty,tz] -> 6D twist [omega(3), v(3)].
+    (..., 7) -> (..., 6)
+
+    omega = SO(3) log of R  (axis-angle, no unit constraint)
+    v     = V^{-1} t        (translational component in se(3))
+
+    V^{-1} = I - 1/2 [omega]_x + c2 * [omega]_x^2
+    where c2 = 1/theta^2 - (1+cos theta)/(2*theta*sin theta),  c2 -> 1/12 as theta -> 0
+
+    Shapes (example with pairwise poses):
+        pose_7d : (B, F, F, 7)
+        omega   : (B, F, F, 3)
+        V_inv   : (B, F, F, 3, 3)
+        v       : (B, F, F, 3)
+        return  : (B, F, F, 6)
+    """
+    q = F.normalize(pose_7d[..., :4], p=2, dim=-1, eps=1e-8)
+    t = pose_7d[..., 4:]  # (..., 3)
+
+    R = quaternion_to_matrix_wxyz(q)          # (..., 3, 3)
+    omega = so3_log_map(R)                    # (..., 3)
+    theta = omega.norm(dim=-1)                # (...,)
+
+    omega_x  = skew_symmetric(omega)          # (..., 3, 3)
+    omega_x2 = torch.matmul(omega_x, omega_x) # (..., 3, 3)
+
+    cos_t = torch.cos(theta)
+    sin_t = torch.sin(theta)
+    # c2 = 1/theta^2 - (1+cos)/(2*theta*sin),  Taylor limit at theta=0 is 1/12
+    c2 = torch.where(
+        theta < 1e-6,
+        torch.full_like(theta, 1.0 / 12.0),
+        1.0 / theta.clamp(min=1e-8).pow(2)
+        - (1.0 + cos_t) / (2.0 * theta.clamp(min=1e-8) * sin_t.clamp(min=1e-8)),
+    )  # (...,)
+
+    # I broadcasts from (3,3) to (..., 3, 3)
+    I = torch.eye(3, device=omega.device, dtype=omega.dtype)
+    V_inv = I - 0.5 * omega_x + c2[..., None, None] * omega_x2  # (..., 3, 3)
+
+    v = torch.matmul(V_inv, t.unsqueeze(-1)).squeeze(-1)  # (..., 3)
+
+    return torch.cat([omega, v], dim=-1)  # (..., 6)
+
+
 def convert_4x4_to_relative_7d(poses_4x4):
     ref_pose_inv = torch.linalg.inv(poses_4x4[:, 0:1, ...])
     rel_poses_4x4 = torch.matmul(ref_pose_inv, poses_4x4)

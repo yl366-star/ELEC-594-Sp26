@@ -187,6 +187,9 @@ def bilinear_sampler(input, coords, align_corners=True, padding_mode="border"):
     coords.mul_(scale)  # coords = coords * scale
     coords.sub_(1)  # coords = coords - 1
 
+    input = input.contiguous()
+    coords = coords.contiguous()
+
     return F.grid_sample(input, coords, align_corners=align_corners, padding_mode=padding_mode)
 
 

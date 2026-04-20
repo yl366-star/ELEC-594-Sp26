@@ -25,10 +25,9 @@ class VGGTVisualEncoderWrapper(nn.Module):
             self._load_pretrained(checkpoint_path, strict=strict_load)
 
         
+        self._set_module_requires_grad(self.vggt.aggregator, not freeze_encoder)
         if freeze_encoder and unfreeze_last_n_blocks > 0:
             self._unfreeze_last_n_blocks(self.vggt.aggregator, unfreeze_last_n_blocks)
-
-        self._set_module_requires_grad(self.vggt.aggregator, not freeze_encoder)
         self._set_module_requires_grad(self.vggt.camera_head, unfreeze_camera_head)
         self._set_module_requires_grad(self.vggt.point_head, unfreeze_point_head)
         self._set_module_requires_grad(self.vggt.depth_head, unfreeze_depth_head)

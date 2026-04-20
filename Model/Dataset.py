@@ -87,7 +87,7 @@ class DynamicFrameBatchSampler(Sampler):
             return (self.dataset_len + self.batch_size - 1) // self.batch_size
 
 class Mirror3DDataset(Dataset):
-    def __init__(self, processed_dir, target_size=(336, 336), is_train=True, min_frames=2, max_frames=2):
+    def __init__(self, processed_dir, target_size=(336, 336), is_train=True, min_frames=10, max_frames=10):
         super().__init__()
         self.processed_dir = processed_dir
         self.target_size = target_size
@@ -120,6 +120,7 @@ class Mirror3DDataset(Dataset):
 
     def _clean_normal(self, normal_np):
         normal = torch.from_numpy(normal_np.astype(np.float32)).permute(2, 0, 1)
+        normal = normal * 2.0 - 1.0  # decode (n+1)/2 storage convention back to [-1, 1]
         normal = torch.nan_to_num(normal, nan=0.0, posinf=0.0, neginf=0.0)
         norm = torch.linalg.norm(normal, dim=0, keepdim=True)
         valid = norm > 1e-6
@@ -190,7 +191,7 @@ class Mirror3DDataset(Dataset):
                 key=lambda x: int(x.split("_")[1])
             )
 
-            valid_keys = [k for k in frame_keys if not int(k.split("_")[1]) == 35]
+            valid_keys = [k for k in frame_keys if not int(k.split("_")[1]) == 40]
             if not valid_keys:
                 valid_keys = frame_keys
 
